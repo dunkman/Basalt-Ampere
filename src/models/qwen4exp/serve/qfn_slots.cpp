@@ -344,7 +344,7 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
                                basalt::core::ConversationSegmentPool* pool,
                                basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
     if (reused_bytes) *reused_bytes = 0;
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += size_t(stage_state(k, b).qsa_alloc);
@@ -423,7 +423,7 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
         return false;
     }
     solo_leave(e);
-    if (!ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("copying cells", e)) return false;
     if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
@@ -447,7 +447,7 @@ bool QfnEngine::slot_copy_cells(int from, int to, int64_t positions, std::string
 bool QfnEngine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
-    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
+    if (!commit_settle(e) || !ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
         if (e.empty()) e = std::string("reading cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }

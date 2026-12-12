@@ -241,7 +241,7 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
 
 bool QfnEngine::kv_drain(std::string& e) {
     const basalt::core::OnDevice on0(home_dev());   // (the callers may be on a stage's device: this drain is CUDA0's)
-    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     for (const PfPart& p : pf_parts)
