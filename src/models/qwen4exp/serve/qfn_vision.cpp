@@ -248,7 +248,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     // the encoder runs on the main card: make it current for the whole borrow, refill and table upload (the caller's
     // thread may have been left on a stage's device).  The stage cards are touched only by the res_upload below.
     const basalt::core::OnDevice on_main(0);
-    if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
+    if (!commit_settle(e) || !ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
