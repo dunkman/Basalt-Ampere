@@ -420,12 +420,31 @@ def nvfp4_layout_text(n_expert: int, total: int, layout) -> bytes:
 
 
 # ------------------------------------------------------------------ the drafter
+# The draft layer's width: Flash-Next's (2560/640/512) by default, replaced from the fetched tensors' own shapes by
+# `use_manifest_dims()` so the same converter serves every qwen4exp width (Qwen4-35B-A3B is 2048/512/256).
 MTP_H, MTP_FF, MTP_NE = 2560, 640, 512
 MTP_EXPERTS = ("mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj")
 MTP_Q8 = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
           "self_attn.v_proj.weight", "self_attn.o_proj.weight", "self_attn.indexer.index_qk_proj.weight",
           "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight",
           "mlp.shared_expert.down_proj.weight"}
+
+
+def use_manifest_dims(manifest) -> tuple:
+    """Set MTP_H/MTP_FF/MTP_NE from the fetched tensors' shapes; returns the (H, FF, NE) now in use.
+
+    A manifest of another width would otherwise be refused with "unexpected drafter expert shapes", which is the
+    only thing that kept the converter to Flash-Next's geometry.
+    """
+    global MTP_H, MTP_FF, MTP_NE
+    try:
+        gu = manifest[MTP_EXPERTS[0]]["shape"]
+        dn = manifest[MTP_EXPERTS[1]]["shape"]
+    except (KeyError, TypeError):
+        return MTP_H, MTP_FF, MTP_NE
+    if len(gu) == 3 and len(dn) == 3 and gu[0] == dn[0]:
+        MTP_NE, MTP_FF, MTP_H = int(gu[0]), int(dn[2]), int(dn[1])
+    return MTP_H, MTP_FF, MTP_NE
 
 
 _Q2_0_FACTORS = np.linspace(0.5, 1.0, 17, dtype=np.float32)

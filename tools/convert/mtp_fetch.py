@@ -302,9 +302,15 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--revision", help="read this revision of the checkpoint instead of the pinned one (e.g. main); "
                                        "its tensors are not hash-checked")
+    ap.add_argument("--repo", help="read another checkpoint repository (e.g. Qwen/Qwen4-35B-A3B); its tensors are "
+                                   "not hash-checked, since SHA256 covers the pinned one")
     a = ap.parse_args()
-    if a.revision:
-        global REVISION, REPO
+    global REVISION, REPO
+    if a.repo:
+        # another repository: its own revision, and the pinned hashes do not describe its tensors
+        REPO = HF_ENDPOINT + "/%s/resolve/%s/" % (a.repo.strip("/"), a.revision or "main")
+        REVISION = a.revision or "main"
+    elif a.revision:
         REVISION = a.revision
         REPO = REPO.replace("/resolve/%s/" % PINNED_REVISION, "/resolve/%s/" % a.revision)
     if a.cmd == "verify":                           # offline
