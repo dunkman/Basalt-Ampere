@@ -23,6 +23,12 @@
 
 #include "basalt/models/qwen4exp/shape.hpp"
 
+// the sm_86 hyper-connection mix's tiled kernel: included here, outside the namespaces below, because it
+// opens its own (the .inc that calls it lives in basalt::prefill's namespace)
+#if BASALT_CUDA_CC < 89
+#include "basalt/kernels/fp8_ampere/gr_up_mix.cuh"
+#endif
+
 namespace basalt::prefill {
 using models::qwen4exp::kFlash;
 using models::qwen4exp::kMoe;

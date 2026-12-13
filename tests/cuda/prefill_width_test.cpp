@@ -143,6 +143,19 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device - skipped\n");
         return 77;
     }
+    // This test wants a chunk's bits to not depend on its width, which needs cuBLASLt to hold one
+    // algorithm valid at every width of a shape.  Ampere has no such algorithm for these products (the
+    // engine logs "no one algorithm for a N x K product at every window width" there), so the width's
+    // bits differ by up to ~4e-4 and the property under test cannot hold: the test is skipped.
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+        std::printf("getDeviceProperties failed\n");
+        return 1;
+    }
+    if (!(prop.major > 8 || (prop.major == 8 && prop.minor >= 9))) {
+        std::printf("SKIP: needs a cuBLASLt algorithm valid at every width (sm_%d%d has none)\n", prop.major, prop.minor);
+        return 77;
+    }
 
     const Geometry geometries[] = {
         {2560, 6144, "ssm_out"}, {2560, 2560, "attn_kv"}, {6144, 2560, "attn_gate"}, {640, 2560, "shared_ff"},

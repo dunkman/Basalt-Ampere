@@ -62,6 +62,14 @@ void fill_blocks(std::vector<uint8_t>& buf, uint64_t seed) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    // The MXFP8 experts run on Blackwell's block-scaled MMA; on any older card the path is compiled out
+    // (it logs "prefill mxfp8 requires sm_120+ block-scaled MMA" and exits).
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 1;
+    if (!(prop.major >= 12)) {
+        std::printf("SKIP: requires Blackwell (sm_120+), this is sm_%d%d\n", prop.major, prop.minor);
+        return 77;
+    }
 
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         const int E = 2304, F = 1152, n = 128, rows = 4096, k_used = 8, pairs = rows * k_used;

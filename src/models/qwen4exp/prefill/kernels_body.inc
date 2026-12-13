@@ -1071,16 +1071,27 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
                  const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
     gr_up_mix_q_t<false>(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 }
+#if BASALT_CUDA_CC < 89
+// The tiled kernel: the weight tile is staged once per block and reused across the block's tokens, so each
+// weight element is converted once per block instead of once per token (the sm_86 fallback has no hardware
+// E4M3 -> float conversion, so the conversion dominated the kernel).  The kernel and the GEMV one it replaces
+// live in include/basalt/kernels/fp8_ampere/gr_up_mix.cuh (included at the top of this file, outside the
+// namespace: it opens its own).
+#endif
+
 void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T,
                   void* stream) {
 #if BASALT_CUDA_CC >= 89
     gr_up_mix_q_t<true>(lo, (int8_t*) lq, ls, (const int8_t*) wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
 #else
-    (void) lo; (void) lq; (void) ls; (void) wq; (void) ws; (void) R; (void) rs;
-    (void) w_norm; (void) mixed; (void) mixed16; (void) mixed_h; (void) T; (void) stream;
-    basalt::log::error("basalt", "hc_fp8 prefill requires sm_89 or higher");
-    std::exit(1);
+    if (T <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    gr_silu_q_kernel<true><<<(unsigned) ((T + 7) / 8), 256, 0, s>>>(lo, (int8_t*) lq, ls, T);
+    check("gr_silu_q_f8_ampere");
+    basalt::kernels::fp8_ampere::launch_gr_up_mix_f8_ampere_tiled<N, HC, LR, D>(lq, ls, wq, ws, R, rs, w_norm, mixed,
+                                                                                mixed16, mixed_h, T, s);
+    check("gr_up_mix_f8_ampere");
 #endif
 }
 template <bool F8>

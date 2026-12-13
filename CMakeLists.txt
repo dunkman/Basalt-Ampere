@@ -2694,6 +2694,22 @@ if(BUILD_TESTING)
   target_link_libraries(fp8_a8_gemm_test PRIVATE fp8_tma ${_gpu_runtime_target})
   basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
   set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the sm_86 product: the tiled kernel against the GEMV kernel it replaces and against a CPU product; the
+  # Ampere path exists only on that architecture
+  if(BASALT_CUDA_CC LESS 89)
+    add_executable(fp8_a8_gemm_ampere_test tests/kernels/fp8_a8_gemm_ampere_test.cu)
+    set_target_properties(fp8_a8_gemm_ampere_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+    target_link_libraries(fp8_a8_gemm_ampere_test PRIVATE fp8_tma ${_gpu_runtime_target})
+    basalt_gpu_test(NAME fp8_a8_gemm_ampere_test COMMAND fp8_a8_gemm_ampere_test)
+    set_tests_properties(fp8_a8_gemm_ampere_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # the sm_86 hyper-connection up product and mix: the tiled kernel against the GEMV one
+    add_executable(gr_up_mix_f8_ampere_test tests/kernels/gr_up_mix_f8_ampere_test.cu)
+    set_target_properties(gr_up_mix_f8_ampere_test PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+    target_include_directories(gr_up_mix_f8_ampere_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(gr_up_mix_f8_ampere_test PRIVATE ${_gpu_runtime_target})
+    basalt_gpu_test(NAME gr_up_mix_f8_ampere_test COMMAND gr_up_mix_f8_ampere_test)
+    set_tests_properties(gr_up_mix_f8_ampere_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
 endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
@@ -3094,5 +3110,28 @@ if(BUILD_TESTING)
     target_link_libraries(direct_file_async_test PRIVATE platform Threads::Threads)
     basalt_embed_manifest(direct_file_async_test)
     basalt_cpu_test(NAME direct_file_async_test COMMAND direct_file_async_test)
+  endif()
+
+  # Ampere (sm_86) has no FP8 tensor cores, no block-scaled MMA and no FP4 TMA.  The tests that cover
+  # those paths skip themselves on an older card (they detect the compute capability and exit 77 with
+  # the reason), so ctest has to read 77 as "skipped" and not as "failed": SKIP_RETURN_CODE 77 is what
+  # the other arch-limited tests in this file already use.
+  if(BASALT_CUDA_CC EQUAL 86)
+    set(_sm86_unsupported_gpu_tests
+      gqa_attn_parity            # the decode kernel's bits against hashes frozen on Ada
+      gqa_window_parity          # the same, for the window attention
+      prefill_width_test         # needs a cuBLASLt algorithm valid at every width
+      fp8_gemm_test              # "prefill fp8 requires sm_89 or higher"
+      bf16_chunk_test            # the same prefill fp8 path
+      moe_mxfp8_test             # "prefill mxfp8 requires sm_120+ block-scaled MMA"
+      qwen4_mx8_prefill_parity   # the same prefill mxfp8 path
+      prefill_fp4_test           # "prefill fp4: run_batch requires sm_100+"
+    )
+    foreach(_t IN LISTS _sm86_unsupported_gpu_tests)
+      if(TEST ${_t})
+        set_tests_properties(${_t} PROPERTIES SKIP_RETURN_CODE 77)
+      endif()
+    endforeach()
+    message(STATUS "basalt: sm_86 skips ${_sm86_unsupported_gpu_tests} (no FP8/MXFP8/FP4 tensor cores)")
   endif()
 endif()

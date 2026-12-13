@@ -995,6 +995,17 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    // The FP4 experts' batched path runs on Blackwell's FP4 tensor cores; on any older card it is
+    // compiled out (it logs "prefill fp4: run_batch requires sm_100+" and exits).
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+        std::printf("getDeviceProperties failed\n");
+        return 1;
+    }
+    if (!(prop.major >= 10)) {
+        std::printf("SKIP: requires Blackwell (sm_100+), this is sm_%d%d\n", prop.major, prop.minor);
+        return 77;
+    }
     bool do_bench = true;
     for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
     try {

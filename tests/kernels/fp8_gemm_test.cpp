@@ -55,6 +55,14 @@ void fill_x(float* d, size_t n, uint64_t seed) {
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    // The prefill FP8 products run on Ada's FP8 tensor cores; on an older card the path is compiled out
+    // (it logs "prefill fp8 requires sm_89 or higher" and exits), so there is nothing to test here.
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 1;
+    if (!(prop.major > 8 || (prop.major == 8 && prop.minor >= 9))) {
+        std::printf("SKIP: requires Ada or newer (sm_89+), this is sm_%d%d\n", prop.major, prop.minor);
+        return 77;
+    }
     std::mt19937 rng(3);
     std::normal_distribution<float> nd;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {

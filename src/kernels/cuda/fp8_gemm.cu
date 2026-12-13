@@ -340,6 +340,24 @@ void fp8_a8_quantize_bf16(const std::uint16_t* x, int k, int tokens, std::uint8_
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 
+
+#if BASALT_CUDA_CC < 89
+#include "basalt/kernels/fp8_ampere/fp8_gemm.cuh"
+
+namespace {
+
+using basalt::kernels::fp8_ampere::launch_ampere_fp8_gemm_tiled;
+
+template <int Mode>
+void launch_ampere_fp8_gemm(const Fp8A8Gemm& g, void* out, void* stream, const float* beta = nullptr,
+                            const float* routed = nullptr) {
+    launch_ampere_fp8_gemm_tiled<Mode>(g, out, stream, beta, routed);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace
+#endif
+
 void fp8_a8_quantize_f32(const float* x, int k, int tokens, std::uint8_t* codes, float* scales, void* stream) {
     fp8_a8_quantize_kernel<float, 256><<<tokens, 256, 0, (cudaStream_t) stream>>>(x, k, codes, scales);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
@@ -352,9 +370,7 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::BF16>(g, y, (cudaStream_t) stream);
 #else
-    (void) g; (void) y; (void) stream;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<0>(g, y, stream);
 #endif
 }
 
@@ -365,9 +381,7 @@ void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::F32>(g, y, (cudaStream_t) stream);
 #else
-    (void) g; (void) y; (void) stream;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<1>(g, y, stream);
 #endif
 }
 
@@ -397,9 +411,7 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::SwiGlu>(g, y, (cudaStream_t) stream_);
 #else
-    (void) g; (void) y; (void) stream_;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<2>(g, y, stream_);
 #endif
 }
 
@@ -422,9 +434,7 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
 #elif BASALT_CUDA_CC >= 89
     launch_ada_gemm<AdaFp8Mode::SharedDown>(g, y, (cudaStream_t) stream_, beta, routed);
 #else
-    (void) g; (void) y; (void) stream_; (void) beta; (void) routed;
-    basalt::log::error("basalt", "fp8_a8_gemm requires sm_89 or higher");
-    std::abort();
+    launch_ampere_fp8_gemm<3>(g, y, stream_, beta, routed);
 #endif
 }
 

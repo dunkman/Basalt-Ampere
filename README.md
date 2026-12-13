@@ -22,7 +22,8 @@ Measured standalone on a single NVIDIA RTX 3090 (24 GB) running **Qwen4-35B-A3B*
 - **Peak coding throughput:** `UD-IQ3_XXS` reaches **301 t/s** on coding prompts with DFlash 2 while staying 100% resident in 24 GB VRAM alongside 65K context and dynamic vision.
 - **Ampere (`sm_86`) notes & limitations:**
   - Standard GGUF-converted packs (`UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_M`, `Q8_0`, etc.) and NVFP4 (`fp4_dense` / `moe_fp4` via FP16 MMA) are supported on `sm_86`.
-  - Packs relying on hardware FP8 tensor cores (`hc_fp8`, `fp8_a8_gemm`, `prefill fp8`, or `mxfp8`) require Ada/Blackwell (`sm_89+`).
+  - Packs relying on hardware FP8 tensor cores (`prefill fp8` or `mxfp8`) require Ada/Blackwell (`sm_89+`).
+  - The Qwen4-35B-A3B NVFP4 pack's `hc_fp8` hyper-connections are the exception: their batched prompt path has an `sm_86` fallback (the E4M3 codes are converted in software, since Ampere has no FP8 tensor cores and no hardware E4M3 conversion), so the pack serves on `sm_86`. The prompt read is slower than on `sm_89+` for that reason. The MXFP8 pack's block-scaled prompt path still needs `sm_120+`.
   - For mixed Ada/Blackwell main GPU + Ampere peer tiers, build with `-DCMAKE_CUDA_ARCHITECTURES=89 -DPEER_AMPERE=ON` (also upstream in `KurrynDev13/Basalt-Ada`).
   - The **`ampere-sm86`** branch is the default branch of this repo; **`main`** stays synced to upstream `KurrynDev13/Basalt-Ada`.
 

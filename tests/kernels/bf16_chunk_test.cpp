@@ -136,6 +136,14 @@ bool report(const char* what, bool same) {
 int main() {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    // The chunk's BF16 path goes through the prefill FP8 products, which need Ada's FP8 tensor cores; on
+    // an older card that path is compiled out (it logs "prefill fp8 requires sm_89 or higher" and exits).
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 1;
+    if (!(prop.major > 8 || (prop.major == 8 && prop.minor >= 9))) {
+        std::printf("SKIP: requires Ada or newer (sm_89+), this is sm_%d%d\n", prop.major, prop.minor);
+        return 77;
+    }
     bool ok = true;
     const int64_t T = 300, H = 5120;
     std::vector<uint16_t> xb;

@@ -183,6 +183,17 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    // The MXFP8 routed experts run on Blackwell's block-scaled MMA; on any older card the path is
+    // compiled out (it logs "prefill mxfp8 requires sm_120+ block-scaled MMA" and exits).
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+        std::printf("getDeviceProperties failed\n");
+        return 1;
+    }
+    if (!(prop.major >= 12)) {
+        std::printf("SKIP: requires Blackwell (sm_120+), this is sm_%d%d\n", prop.major, prop.minor);
+        return 77;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
     const int n = 5, tokens = 200, row0 = 100, rows_total = 700;

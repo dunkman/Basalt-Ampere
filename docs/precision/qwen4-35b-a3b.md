@@ -119,6 +119,34 @@ Paired on the same rows (2,000 conversation bootstrap resamples), E4M3 activatio
 than the published base pack above because the tested pack is an uncensored fine-tune scored against the base BF16 reference;
 the paired difference isolates the `hc_fp8` kernel change.)
 
+### The `sm_86` prompt path
+
+`sm_86` has no FP8 tensor cores and no hardware E4M3-to-float conversion (the F2FP family is
+`sm_89+`), so the `hc_fp8` mix and the row-scaled W8A8 product convert every code in software and
+read the weight again for every token. Their Ampere kernels tile the products over the tokens: a
+block stages the weight tile once and reuses it across the block's tokens, so each weight element is
+converted once per block instead of once per token. The products are the ones the untiled kernels
+compute and their order over `k` is unchanged, within the same numerical bound.
+
+Against the `qwen4-35b-a3b/` reference in [jesdga/basalt-quality-v2]
+(https://huggingface.co/datasets/jesdga/basalt-quality-v2), over the 410 conversations that fit a
+5,120-token context (201,448 assistant rows), `--quality-max-context 5120 --quality-boot 2000`, the
+published NVFP4 pack, RTX 3060, two runs of each path in ABBA order:
+
+| `sm_86` prompt path | Run | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: |
+| One token per block | 1 | 0.070952 ± 0.003785 | 93.67 ± 0.26% | 1.045710 ± 0.002669 |
+| One token per block | 2 | 0.071028 ± 0.003759 | 93.67 ± 0.25% | 1.045995 ± 0.002684 |
+| Tiled over the tokens | 1 | 0.070756 ± 0.003760 | 93.72 ± 0.25% | 1.045909 ± 0.002649 |
+| Tiled over the tokens | 2 | 0.070404 ± 0.003759 | 93.72 ± 0.25% | 1.045671 ± 0.002651 |
+
+Paired on the same rows (2,000 conversation bootstrap resamples), the tiling moves KLD +0.000196 ±
+0.000339 and +0.000548 ± 0.000321 in two samples, while two runs of the same path differ by
+-0.000076 ± 0.000356 and +0.000352 ± 0.000309: the difference between the paths is not separable from
+the engine's own run-to-run variation. In exchange a 3,998-token prompt read goes from 160.1 to
+1,064.7 tokens/s (the GPU kernels' time from 23.97 s to 2.32 s), and decode is unchanged (123.9
+against 125.3 tokens/s, within run-to-run noise).
+
 ### KV cache
 
 `--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
