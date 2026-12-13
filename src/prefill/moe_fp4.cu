@@ -1812,8 +1812,8 @@ void warm() {
     (void) cudaFuncGetAttributes(&a, rebase_kernel);
     (void) cudaGetLastError();
 }
-#elif BASALT_CUDA_CC >= 86
-// Ada / Ampere (sm_86+): native mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 over in-place NVFP4 blobs.
+#elif BASALT_CUDA_CC >= 80
+// Ada / Ampere (sm_80+): native mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 over in-place NVFP4 blobs.
 // Activations are stored row-major as FP16 (no FP4 double-term quantization); weights unpack E2M1 * UE4M3 directly
 // into FP16 pairs per 16-value sub-block in registers, matching NVFP4 precision with full FP32 accumulation.
 constexpr int kAdaBT = 128;          // 2 x kTileTokens (matches plan_blocks_kernel / max_blocks)
@@ -2445,5 +2445,5 @@ void run_batch(const Batch&, void*) {
 }
 void warm() {}
 
-#endif  // BASALT_CUDA_CC >= 100 / >= 89
+#endif  // BASALT_CUDA_CC >= 100 / >= 80
 }  // namespace basalt::prefill::fp4
