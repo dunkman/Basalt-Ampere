@@ -338,7 +338,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             }
     }
 }
-#elif BASALT_CUDA_CC >= 89
+#elif BASALT_CUDA_CC >= 80
 constexpr int BT = 64, BR = 128, BK = 64, ST = 2;
 constexpr int WT = 2, WR = 2, NT = WT * WR * 32;
 constexpr int WTOK = BT / WT, WROW = BR / WR;
@@ -362,6 +362,7 @@ struct AdaArgs {
     int nseg, ntok, k_cols, tok_tiles, epi;
 };
 
+#if BASALT_CUDA_CC >= 89
 __device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1, unsigned a2,
                                          unsigned a3, unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
@@ -369,6 +370,23 @@ __device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float&
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#else
+// Exact E4M3 -> FP16 * 2^-8 for every finite E4M3 byte (zero, subnormals, and normals):
+// sign bit 7 -> bit 15 (<< 8), exponent+mantissa bits 0..6 -> bits 7..13 (<< 7).
+// Both A and B carry the 2^-8 factor, cancelled exactly by * 65536.0f (2^16) in the FP32 epilogue.
+template <unsigned SEL>
+__device__ __forceinline__ unsigned e4m3x2_f16x2_s8(unsigned w) {
+    const unsigned u = __byte_perm(w, 0u, SEL);
+    return ((u & 0x00800080u) << 8) | ((u & 0x007f007fu) << 7);
+}
+__device__ __forceinline__ void mma_f16(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1, unsigned a2,
+                                        unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
 __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(n) : "memory");
 }
@@ -436,12 +454,41 @@ __global__ void __launch_bounds__(NT) gemm_kernel_ada(const __grid_constant__ Ad
 #pragma unroll
             for (int mr = 0; mr < MR; ++mr)
                 ldsm2(b_frag[mr][0], b_frag[mr][1], su(ws + sw64(wrw * WROW + mr * 8 + b_row, ks * 32 + b_col)));
+#if BASALT_CUDA_CC >= 89
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr)
                     mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3],
                              a[mt][0], a[mt][1], a[mt][2], a[mt][3], b_frag[mr][0], b_frag[mr][1]);
+#else
+            // Ampere (sm_80 / sm_86): branchless exact E4M3 -> FP16 * 2^-8 unpack + native m16n8k16 FP16 MMA.
+            // Within each 16-wide K slice, lane t=(lane&3) holds K={4t+0,4t+1} in bytes 0..1 and K={4t+2,4t+3}
+            // in bytes 2..3 for both A and B; the identical K-permutation preserves the exact dot product with
+            // zero shuffles, and hoisting the unpack outside the MT x MR loop avoids redundant conversions.
+#pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                unsigned af[MT][4];
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const unsigned lo = a[mt][2 * kh], hi = a[mt][2 * kh + 1];
+                    af[mt][0] = e4m3x2_f16x2_s8<0x4140u>(lo);
+                    af[mt][1] = e4m3x2_f16x2_s8<0x4140u>(hi);
+                    af[mt][2] = e4m3x2_f16x2_s8<0x4342u>(lo);
+                    af[mt][3] = e4m3x2_f16x2_s8<0x4342u>(hi);
+                }
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr) {
+                    const unsigned bw = b_frag[mr][kh];
+                    const unsigned rb0 = e4m3x2_f16x2_s8<0x4140u>(bw);
+                    const unsigned rb1 = e4m3x2_f16x2_s8<0x4342u>(bw);
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt)
+                        mma_f16(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3],
+                                af[mt][0], af[mt][1], af[mt][2], af[mt][3], rb0, rb1);
+                }
+            }
+#endif
         }
         __syncthreads();
     }
@@ -461,8 +508,13 @@ __global__ void __launch_bounds__(NT) gemm_kernel_ada(const __grid_constant__ Ad
             for (int mr = 0; mr < MR; ++mr) {
                 const int r = row0 + wrw * WROW + mr * 8 + 2 * (lane & 3);
                 if (r >= sg.rows) continue;
+#if BASALT_CUDA_CC >= 89
                 float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws),
                                        __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws));
+#else
+                float2 v = make_float2(__fmul_rn(__fmul_rn(acc[mt][mr][2 * h] * 65536.0f, as), ws),
+                                       __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1] * 65536.0f, as), ws));
+#endif
                 if constexpr (BF16) {
                     if (add) {
                         const float2 res = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(brow + r));
@@ -700,7 +752,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
     ck("gemm");
 }
-#elif BASALT_CUDA_CC >= 89
+#elif BASALT_CUDA_CC >= 80
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
@@ -737,7 +789,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 #else
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     (void) seg; (void) nseg; (void) w_cols; (void) act; (void) rows; (void) epi; (void) stream;
-    basalt::log::error("basalt", "prefill fp8 requires sm_89 or higher");
+    basalt::log::error("basalt", "prefill fp8 requires sm_80 or higher");
     std::exit(1);
 }
 #endif

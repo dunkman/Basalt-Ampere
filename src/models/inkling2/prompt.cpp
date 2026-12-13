@@ -1145,7 +1145,7 @@ private:
 #if BASALT_CUDA_CC >= 100
     bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
-#elif BASALT_CUDA_CC >= 86
+#elif BASALT_CUDA_CC >= 80
     static bool ada_fp4_enabled() {
         static const bool on = []() {
             const char* v = std::getenv("BASALT_ADA_FP4_PREFILL");
@@ -1243,10 +1243,11 @@ private:
         d.w_cols = F;
 #if BASALT_CUDA_CC >= 100
         d.a4 = b().a4h;
+        d.gs = b().gsh;
 #else
         d.a4 = h16;
+        d.gs = nullptr;
 #endif
-        d.gs = b().gsh;
         d.tile_off = b().tile_off;
         auto* gu16 = reinterpret_cast<uint16_t*>(b().gu);
         d.dst = nullptr;
