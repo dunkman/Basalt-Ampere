@@ -1243,10 +1243,11 @@ private:
         d.w_cols = F;
 #if BASALT_CUDA_CC >= 100
         d.a4 = b().a4h;
+        d.gs = b().gsh;
 #else
         d.a4 = h16;
+        d.gs = nullptr;
 #endif
-        d.gs = b().gsh;
         d.tile_off = b().tile_off;
         auto* gu16 = reinterpret_cast<uint16_t*>(b().gu);
         d.dst = nullptr;
