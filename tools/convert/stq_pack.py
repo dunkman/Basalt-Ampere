@@ -95,12 +95,12 @@ def read_sf_tensor_f32(path: Path, key: str) -> np.ndarray:
 def read_base_tensor_f32(base_path: Path, mf: ModelFile, meta: dict, name: str) -> np.ndarray:
     tinfo = meta["tensors"][name]
     sec_name = tinfo.get("section", "gguf")
-    sec_off, sec_sz, _ = mf.sections[sec_name]
+    sec_path, sec_off, sec_sz = mf.at(sec_name)
     off = tinfo["offset"]
     nbytes = tinfo["bytes"]
     if off + nbytes > sec_sz:
         raise ValueError(f"base tensor {name} out of bounds in section {sec_name}")
-    with open(base_path, "rb") as f:
+    with open(sec_path, "rb") as f:
         f.seek(sec_off + off)
         raw = f.read(nbytes)
     tid = tinfo["type_id"]
@@ -511,17 +511,18 @@ def build_pack(
 
     w = ModelWriter(str(tmp_path))
     try:
-        for sec_name, (sec_off, sec_sz, _) in mf.sections.items():
+        for sec_name in mf.sections:
+            sec_path, sec_off, sec_sz = mf.at(sec_name)
             if sec_name in ("experts", "experts.layout", "meta"):
                 continue
             if sec_name == "engram" and engram_mf is not None:
-                e_off, e_sz, _ = engram_mf.sections["engram"]
+                e_path, e_off, e_sz = engram_mf.at("engram")
                 print(f"Copying section 'engram' ({e_sz / 1024**3:.2f} GiB) from {engram_from}...", flush=True)
-                w.add_file("engram", str(engram_from), e_off, e_sz)
+                w.add_file("engram", e_path, e_off, e_sz)
                 continue
             if sec_sz >= 100 << 20:
                 print(f"Copying section '{sec_name}' ({sec_sz / 1024**3:.2f} GiB) from {base_path.name}...", flush=True)
-            w.add_file(sec_name, str(base_path), sec_off, sec_sz)
+            w.add_file(sec_name, sec_path, sec_off, sec_sz)
 
         w.add_bytes("experts.layout", layout_text.encode("utf-8"))
         print(f"Streaming section 'experts' ({stats['experts_gib']:.2f} GiB)...", flush=True)

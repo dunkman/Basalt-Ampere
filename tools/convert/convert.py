@@ -285,7 +285,7 @@ def splice_dense_i8(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -367,7 +367,7 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     hd = None
     if a.head_i8:
@@ -453,7 +453,7 @@ def splice_ple(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -545,7 +545,7 @@ def splice_experts_mxfp8(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -616,7 +616,7 @@ def splice_mtp(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -701,7 +701,7 @@ def splice_one_copy(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -1051,7 +1051,7 @@ def convert(a) -> None:
         if head[:4] != b"GGUF" or arch.projector_type.encode() not in head:
             die(f"{a.mmproj} is not a {arch.projector_type} projector GGUF")
     if a.sections_from:
-        base = ModelFile(a.sections_from) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
+        base = ModelFile(a.sections_from, one_file=True) if Path(a.sections_from).is_file() else die(f"missing input: {a.sections_from}")
         if a.mtp_source or a.mtp_dense or a.draft_vocab or a.mmproj or a.no_vision or getattr(a, "dspark", None):
             die("--sections-from supplies the drafter and vision sections; do not combine it with "
                 "--mtp-source, --mtp-dense, --draft-vocab, --mmproj, --dspark or --no-vision")
@@ -1389,7 +1389,7 @@ def from_checkpoint(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src)) if src is not None else None
+    base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
@@ -1677,7 +1677,7 @@ def from_exl3(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     if src is not None and not src.is_file():
         die(f"missing input: {src}")
-    base = ModelFile(str(src)) if src is not None else None
+    base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
     q6k = not a.dense_q8_0
     try:
@@ -1840,7 +1840,7 @@ def requant_dense(a) -> None:
         die(f"missing input: {src}")
     if a.checkpoint and not Path(a.checkpoint).is_dir():
         die(f"missing input: {a.checkpoint}")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     gguf_off, _ = base.section("gguf")
     tensors = meta["tensors"]
@@ -1937,6 +1937,9 @@ def main():
     ap.add_argument("--undo-dir", metavar="DIR", help="with --into: a new directory for what --roll-back restores")
     ap.add_argument("--roll-back", action="store_true", help="with --into and --undo-dir: restore the pack as it was")
     ap.add_argument("--out", help="the .basalt file to write")
+    ap.add_argument("--max-part-gb", type=float, default=480, metavar="GB",
+                    help="largest file of a pack, in GB of 10^9 bytes (default 480; Hugging Face takes 500): a pack over it "
+                         "is cut at section boundaries into NAME-01.basalt, NAME-02.basalt, ...; one section over it is an error")
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
@@ -2029,6 +2032,11 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf: print every section's offset and size and write nothing")
     a = ap.parse_args()
+    if a.max_part_gb <= 0:
+        ap.error("--max-part-gb must be above 0")
+    global _PART_CUT
+    _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
+    ModelWriter.section_limit = int(a.max_part_gb * 1e9)
     if a.ngram_from_base and not a.exl3:
         ap.error("--ngram-from-base needs --exl3")
     if a.exl3 and (a.verify or a.dspark or a.dfly or a.dmtp or a.into or a.undo_dir or a.roll_back or a.requant_dense_q6k
@@ -2240,5 +2248,24 @@ def main():
     convert(a)
 
 
+_PART_CUT: tuple[str, int] | None = None
+
+
+def cut_into_parts() -> list[str]:
+    """After a conversion: a pack over --max-part-gb is cut where it lies into NAME-01.basalt, NAME-02.basalt, ..."""
+    if _PART_CUT is None or not Path(_PART_CUT[0]).is_file() or Path(_PART_CUT[0]).stat().st_size <= _PART_CUT[1]:
+        return []
+    import model_file as M
+    try:
+        files = M.split_in_place(_PART_CUT[0], _PART_CUT[1])
+        M.ModelFile(files[0])
+    except (ValueError, OSError) as e:
+        die(f"{_PART_CUT[0]}: {e}")
+    for f in files:
+        print(f"part {f}  {Path(f).stat().st_size} bytes")
+    return files
+
+
 if __name__ == "__main__":
     main()
+    cut_into_parts()

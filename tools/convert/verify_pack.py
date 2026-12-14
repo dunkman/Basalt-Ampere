@@ -98,8 +98,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
-    file_map = np.memmap(pack, dtype=np.uint8, mode="r")
-    print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
+    file_maps = {q: np.asarray(np.memmap(q, dtype=np.uint8, mode="r")) for q in m.parts}
+    print(f"{pack}: {len(m.names())} sections in {len(m.parts)} file(s), {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
     # sections: alignment and checksums
     print("sections:")
@@ -112,9 +112,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         if not ok:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
 
+    section_views = {n: file_maps[q][off:off + size] for n in m.sections for q, off, size in [m.at(n)]}
+
     def section_view(name):
-        off, size = m.section(name)
-        return file_map[off:off + size]
+        return section_views[name]
 
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
