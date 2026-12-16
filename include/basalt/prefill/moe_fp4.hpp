@@ -11,6 +11,16 @@
 namespace basalt::prefill::fp4 {
 
 constexpr int kTileTokens = 64;
+
+#if BASALT_CUDA_CC >= 86 && BASALT_CUDA_CC < 100
+// Layer addresses travel as kernel arguments so no pointer upload can wait on the compute stream.
+struct ResidentBlobs {
+    static constexpr int capacity = 256;
+    const uint8_t* ptr[capacity] = {};
+};
+void plan_resident(const int32_t* bounds, int n, int32_t* blk_off, const ResidentBlobs& src,
+                   unsigned long long* dst, void* stream);
+#endif
 constexpr int kMaxExperts = 16;   // experts per launch
 
 /// Bytes of the activation planes for `rows` rows of `cols` values (multiple of 64: a last half k-tile is padded) split

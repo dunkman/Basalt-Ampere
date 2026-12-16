@@ -4,6 +4,7 @@
 // (src/ops/offloaded_sparse_moe/cuda/wide_expert.cuh, src/ops/common/mma.cuh).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "basalt/prefill/moe_fp4.hpp"
+#include <type_traits>
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -1884,10 +1885,14 @@ __device__ __forceinline__ uint32_t hmul2_u(uint32_t a, uint32_t b) {
 
 __device__ __forceinline__ int swa_ada(int rr, int lb) { return rr * kAdaAStride + (lb ^ ((rr & 7) << 4)); }
 
+template<class Table>
 __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, int32_t* __restrict__ tile_off,
-                                   int32_t* __restrict__ blk_off) {
+                                   int32_t* __restrict__ blk_off, const __grid_constant__ Table src, unsigned long long* dst) {
     __shared__ int32_t ts[1024], bs[1024];
     const int j = threadIdx.x;
+    if constexpr (std::is_same_v<Table, ResidentBlobs>) {
+        if (j < n) dst[j] = reinterpret_cast<unsigned long long>(src.ptr[j]);
+    }
     const int cnt = j < n ? bounds[j + 1] - bounds[j] : 0;
     ts[j] = (cnt + kTileTokens - 1) / kTileTokens;
     bs[j] = (cnt + kAdaBT - 1) / kAdaBT;
@@ -1900,11 +1905,11 @@ __global__ void plan_blocks_kernel(const int32_t* __restrict__ bounds, int n, in
         __syncthreads();
     }
     if (j < n) {
-        tile_off[j + 1] = ts[j];
+        if (tile_off) tile_off[j + 1] = ts[j];
         blk_off[j + 1] = bs[j];
     }
     if (j == 0) {
-        tile_off[0] = 0;
+        if (tile_off) tile_off[0] = 0;
         blk_off[0] = 0;
     }
 }
@@ -2268,8 +2273,13 @@ void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_o
     }
     int p2 = 1;
     while (p2 < n) p2 <<= 1;
-    plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off);
+    plan_blocks_kernel<<<1, p2, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, 0, nullptr);
     ck(cudaGetLastError(), "plan_blocks");
+}
+void plan_resident(const int32_t* bounds, int n, int32_t* blk_off, const ResidentBlobs& src,
+                   unsigned long long* dst, void* stream) {
+    plan_blocks_kernel<<<1, ResidentBlobs::capacity, 0, (cudaStream_t) stream>>>(bounds, n, nullptr, blk_off, src, dst);
+    ck(cudaGetLastError(), "resident block plan");
 }
 void rebase(const int32_t* bounds, int n, int32_t* out, void* stream) {
     rebase_kernel<<<1, n + 1, 0, (cudaStream_t) stream>>>(bounds, n, out);
