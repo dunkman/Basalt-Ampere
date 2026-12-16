@@ -76,8 +76,8 @@ public:
     /// projections as native GGUF blocks.
     void bind_native(float* buf, int64_t elems) { nat_ = buf; nat_elems_ = elems; }
     /// `native`, the rows leaving as BF16 (the FP32 product rounded once, as the int8 products' StoreBF16 epilogue rounds
-    /// theirs) at row stride ldy (0: N): W dequantized once, the tokens run against it as many at a time as the bound
-    /// buffer holds; a token's rows do not depend on how many share the product.
+    /// theirs) at row stride ldy (0: N). Aligned Q6_K CUTLASS products write BF16 directly for the whole chunk.
+    /// The portable product processes as many tokens at a time as the bound FP32 buffer holds.
     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy = 0);
 
@@ -151,8 +151,6 @@ private:
 
 
 
-/// The BF16 rows of `n` values as FP16 (exact where the value is in FP16's range), in place when in == out.
-void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream);
 /// fp16(silu(g) * u), saturated, of `rows` rows of `width` BF16 values (out may be g or u).
 void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream);
 

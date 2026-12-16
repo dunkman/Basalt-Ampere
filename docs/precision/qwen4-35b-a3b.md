@@ -36,6 +36,18 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 
 ## Quality against BF16
 
+### Native Q6_K prompt projections
+
+For an SM86 build with CUTLASS headers, set `-DBASALT_CUTLASS_INCLUDE_DIR=<cutlass>/include` at configure time.
+The build reports the selected backend. Aligned Q6_K projections use FP16 inputs and FP32 accumulation
+and round to BF16 in the GEMM epilogue. The thin, unaligned and non-CUTLASS products retain FP32 staging.
+The native GDN output norm rounds to BF16 before converting to saturated FP16 in registers.
+Q8_0 and dense INT8 projections keep their existing matrix products.
+
+Run `native_bf16_parity --bench` for the projection and GDN tests. The projection checks every output
+against the staged product and selected rows and columns against an independent double-precision dot product.
+The norm checks its output against both the two-store path and a double-precision norm over the BF16 recurrent output.
+
 ### Expert rounding
 
 The reference is the BF16 model in vLLM, teacher-forced over the [quality suite](quality-suite.md)'s conversations (here the chat and
