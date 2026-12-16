@@ -324,10 +324,10 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
+    if (kOneRowAlt && T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
 #if BASALT_CUDA_CC >= 90
-    if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
-#else   // the split recurrence writes no state_out: launch_window leaves alt_ready false and the commit keeps the row
+#else
     a.o = b.y;
     if (on_wg(L.out.type)) a.y = nullptr;
     kernels::dec_gdn_rec_split(a, T, s);
@@ -861,14 +861,8 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     cudaMemcpyAsync(b.pos0, first, sizeof first, cudaMemcpyHostToDevice, s);
     if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-    // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use.  Below
-    // sm_90 the window runs the split recurrence (dec_gdn_rec_split), which does not write state_out: the commit runs
-    // instead, as after a longer window.
-#if BASALT_CUDA_CC >= 90
-    st.alt_ready = T == 1 && st.gdn_alt != nullptr;
-#else
-    st.alt_ready = false;
-#endif
+    // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
+    st.alt_ready = kOneRowAlt && T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
     cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {

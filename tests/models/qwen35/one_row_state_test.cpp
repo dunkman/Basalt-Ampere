@@ -2,9 +2,7 @@
 // greedy tokens they give are the picks of one window over the same rows from the same state.  The two commit the state
 // differently (a one-row window may write the state after its row into the other buffer and swap it in; a longer window
 // commits the kept rows), and the window's rows are bitwise the same at every width, so the tokens must match exactly.
-// Below sm_90 the split recurrence wrote no state after the row while the swap still took that buffer, so every one-row
-// window lost the state (fluent text that forgets the prompt).  Needs a 27B pack (argument or BASALT_QWEN35_PACK) and its
-// GPU; exits 77 without either.
+// Needs a 27B pack (argument or BASALT_QWEN35_PACK) and its GPU; exits 77 without either.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
@@ -20,10 +18,11 @@
 using namespace basalt;
 
 namespace {
-void die(const char* what, const model::Result& e) {
-    std::fprintf(stderr, "%s: %s\n", what, e.message.c_str());
+[[noreturn]] void die(const char* what, const std::string& msg) {
+    std::fprintf(stderr, "%s: %s\n", what, msg.c_str());
     std::exit(1);
 }
+[[noreturn]] void die(const char* what, const model::Result& e) { die(what, e.message); }
 
 std::vector<uint8_t> save(model::ModelSession& s, int64_t pos) {
     core::RunningState rs;
@@ -31,10 +30,7 @@ std::vector<uint8_t> save(model::ModelSession& s, int64_t pos) {
     std::vector<uint8_t> bytes(rs.bytes());
     std::memcpy(bytes.data(), rs.head.data(), rs.head.size());
     std::string err;
-    if (!core::running_copy_out(rs, bytes.data(), err)) {
-        std::fprintf(stderr, "copy out: %s\n", err.c_str());
-        std::exit(1);
-    }
+    if (!core::running_copy_out(rs, bytes.data(), err)) die("copy out", err);
     return bytes;
 }
 
@@ -85,7 +81,7 @@ int main(int argc, char** argv) {
     const std::vector<uint8_t> state = save(s, at);
 
     // one-row windows: each row's greedy token is the next row
-    std::vector<int32_t> window(rows), one(rows);
+    std::vector<int32_t> window(rows), one_row_tokens(rows);
     int32_t tok = prompt.back();
     for (int i = 0; i < rows; ++i) {
         window[(size_t) i] = tok;
@@ -93,9 +89,9 @@ int main(int argc, char** argv) {
         r.tokens = &tok;
         r.n_tokens = 1;
         r.pos = at + i;
-        r.next_token = &one[(size_t) i];
+        r.next_token = &one_row_tokens[(size_t) i];
         if (const model::Result e = s.decode_window(r); !e.ok()) die("decode", e);
-        tok = one[(size_t) i];
+        tok = one_row_tokens[(size_t) i];
     }
 
     // the same rows as one window from the same state
@@ -112,9 +108,9 @@ int main(int argc, char** argv) {
     if (const model::Result e = s.decode_window(r); !e.ok()) die("window", e);
 
     int same = 0;
-    while (same < rows && picks[(size_t) same] == one[(size_t) same]) ++same;
+    while (same < rows && picks[(size_t) same] == one_row_tokens[(size_t) same]) ++same;
     std::printf("one-row tokens:");
-    for (int32_t t : one) std::printf(" %d", t);
+    for (int32_t t : one_row_tokens) std::printf(" %d", t);
     std::printf("\nwindow picks:  ");
     for (int32_t t : picks) std::printf(" %d", t);
     std::printf("\n%s one-row windows give the window's picks (%d of %d rows agree before the first difference)\n",

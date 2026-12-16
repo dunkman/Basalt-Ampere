@@ -251,6 +251,10 @@ inline int64_t mtp_vocab(const Model& m) {
     return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
 }
 
+// a one-row window writes the GDN state after its row into the other buffer (SessionState::gdn_alt): the cluster
+// recurrence does; the split one below sm_90 does not, and the commit keeps the row instead
+inline constexpr bool kOneRowAlt = BASALT_CUDA_CC >= 90;
+
 struct SessionState {
     cudaStream_t stream = nullptr;
     cudaStream_t side = nullptr;                  // the GDN commit, beside the block drafter
