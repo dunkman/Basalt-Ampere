@@ -9,6 +9,9 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 
+#ifdef BASALT_SM86_CUTLASS
+#include <cutlass/gemm/device/gemm.h>
+#endif
 #include <cublasLt.h>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -749,18 +752,39 @@ void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, 
 }
 
 namespace {
+#ifdef BASALT_SM86_CUTLASS
+// FP16 X[T,K] * W[N,K]^T. Accumulate each row in FP32 in K order; no split-K.
+// The epilogue is the only BF16 rounding. Unlike the portable path, T is not
+// sliced to the FP32 staging buffer and no FP32 matrix goes through DRAM.
+using Projection = cutlass::gemm::device::Gemm<
+    cutlass::half_t, cutlass::layout::RowMajor, cutlass::half_t, cutlass::layout::ColumnMajor,
+    cutlass::bfloat16_t, cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm80,
+    cutlass::gemm::GemmShape<128, 256, 32>, cutlass::gemm::GemmShape<64, 64, 32>,
+    cutlass::gemm::GemmShape<16, 8, 16>,
+    cutlass::epilogue::thread::LinearCombination<cutlass::bfloat16_t, 8, float, float,
+                                                cutlass::epilogue::thread::ScaleType::Nothing>,
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, 3>;
+
+void project_bf16(const uint16_t* x, const uint16_t* w, uint16_t* y, int t, int n, int k, int ld, void* stream) {
+    using H = cutlass::half_t;
+    using B = cutlass::bfloat16_t;
+    Projection::Arguments args({t, n, k}, {reinterpret_cast<const H*>(x), k},
+                               {reinterpret_cast<const H*>(w), k}, {reinterpret_cast<const B*>(y), ld},
+                               {reinterpret_cast<B*>(y), ld}, {});
+    Projection op;
+    const auto status = op(args, nullptr, static_cast<cudaStream_t>(stream));
+    if (status != cutlass::Status::kSuccess) {
+        basalt::log::error("basalt", "Qwen4 projection [%d,%d,%d]: %s", t, n, k, cutlassGetStatusString(status));
+        std::exit(1);
+    }
+}
+#endif
 __global__ void narrow_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t rows, int64_t width,
                                    int64_t ldy) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * width) return;
     const int64_t r = i / width, c = i % width;
     dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
-}
-__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float f = __uint_as_float((uint32_t) in[i] << 16);
-    out[i] = __half_as_ushort(__float2half_rn(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)));
 }
 __global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
                                        uint16_t* __restrict__ out, int64_t n) {
@@ -782,8 +806,7 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
         q8_multi(X, T, K, &o, 1, prefill::q8::Epilogue::StoreBF16);
         return;
     }
-    // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
-    // chunk against them, as many at a time as the FP32 buffer holds
+    // Dequantize each weight slice once. Only the portable epilogue needs FP32 staging.
     const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
     if (rows <= 0 || scratch_ == nullptr || nat_ == nullptr || nat_elems_ < rows) {
         basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld x %lld", (long long) N, (long long) K);
@@ -792,6 +815,17 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min<int64_t>(rows, N - r0);
         basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+#ifdef BASALT_SM86_CUTLASS
+        // 128-bit accesses. Keep the portable product for unaligned views.
+        constexpr int q6_k = 14;
+        if (ggml_type == q6_k && !thin_fits(X, scratch_, n, K, 0.0f) &&
+            T <= INT_MAX && K <= INT_MAX && n <= INT_MAX && ldy <= INT_MAX &&
+            ((K | n | ldy) & 7) == 0 &&
+            ((uintptr_t(X) | uintptr_t(scratch_) | uintptr_t(Y + r0)) & 15) == 0) {
+            project_bf16(X, scratch_, Y + r0, (int) T, (int) n, (int) K, (int) ldy, stream_);
+            continue;
+        }
+#endif
         const int64_t tb = nat_elems_ / n;
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
@@ -799,10 +833,6 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
             narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
         }
     }
-}
-
-void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
-    if (n > 0) bf16_to_f16_kernel<<<blocks_of(n), 256, 0, (cudaStream_t) stream>>>(in, out, n);
 }
 
 void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream) {

@@ -512,7 +512,7 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 // BF16 (yn16) with the token's largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).  Half: into
 // the FP16 copy (y16) and the FP32 rows (yn), either may be null.  I8: the token's row of an i8_gemm plane
 // (prefill/i8_rows.cuh), the codes at codes + t * HV * S and the scale at scales[t].
-enum class NormOut { E4M3, I8, Bf16, Half };
+enum class NormOut { E4M3, I8, Bf16, Half, Bf16ToHalf };
 constexpr int kNormWarps = 16;
 template <class In, NormOut Out, int HV>
 __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(const In* __restrict__ z,
@@ -551,7 +551,12 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             const int col = lane + 32 * k;
             const float zv = ld1(z + base + col);
             const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
-            if constexpr (Out == NormOut::Half) {
+            if constexpr (Out == NormOut::Bf16ToHalf) {
+                // Preserve the previous two roundings, including saturation after BF16.
+                const float f = __bfloat162float(__float2bfloat16_rn(val));
+                const float sat = isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f);
+                y16[base + col] = __half_as_ushort(__float2half_rn(sat));
+            } else if constexpr (Out == NormOut::Half) {
                 if (y16) y16[base + col] = __half_as_ushort(__float2half_rn(val));
                 if (yn) yn[base + col] = val;
             } else if constexpr (Keep) {
@@ -564,7 +569,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             }
         }
     }
-    if constexpr (Out != NormOut::Half) {
+    if constexpr (Out != NormOut::Half && Out != NormOut::Bf16ToHalf) {
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
         if (lane == 0) red[warp] = m;
@@ -697,7 +702,7 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads) {
 }
 
 namespace {
-template <class In, int HV>
+template <class In, int HV, NormOut Store = NormOut::Half>
 void recurrence_impl(float* state, float* history, const In* qkv, const float* conv_w, const float* gate,
                      const float* beta, const In* z, const float* gamma, float eps, void* work, __nv_bfloat16* y, uint16_t* y16,
                      int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale,
@@ -738,7 +743,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
             gdn_out_norm_token_kernel<In, NormOut::Bf16, HV><<<(unsigned) T, NT, 0, s>>>(
                 z, gamma, eps, y, nullptr, nullptr, reinterpret_cast<__nv_bfloat16*>(yn16), rowmax, nullptr, nullptr, act);
         else if (y16 || yn)
-            gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, nullptr, nullptr,
+            gdn_out_norm_token_kernel<In, Store, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, nullptr, nullptr,
                                                                                     nullptr, nullptr, y16, yn, act);
     }
     check("gdn_recurrence");
@@ -769,6 +774,21 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
     else
         recurrence_impl<__nv_bfloat16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
                                            nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+}
+
+void gdn_recurrence_bf16_to_f16(float* state, float* history, const uint16_t* qkv, const float* conv_w,
+                               const float* gate, const float* beta, const uint16_t* z, const float* gamma,
+                               float eps, void* work, void* y, uint16_t* out, int64_t T, void* stream,
+                               GdnGate act, int v_heads) {
+    const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
+    const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
+    auto* tmp = static_cast<__nv_bfloat16*>(y);
+    if (v_heads == 32)
+        recurrence_impl<__nv_bfloat16, 32, NormOut::Bf16ToHalf>(
+            state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, tmp, out, T, stream, act, nullptr, nullptr, nullptr);
+    else
+        recurrence_impl<__nv_bfloat16, 48, NormOut::Bf16ToHalf>(
+            state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, tmp, out, T, stream, act, nullptr, nullptr, nullptr);
 }
 
 void gdn_prompt_warm() {

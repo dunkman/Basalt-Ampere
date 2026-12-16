@@ -38,6 +38,12 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,
                          float* rowmax = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr);
 
+/// BF16 inputs, norm rounded to BF16 then saturated to FP16 directly in the store for a native projection.
+void gdn_recurrence_bf16_to_f16(float* state, float* history, const uint16_t* qkv, const float* conv_w,
+                               const float* gate, const float* beta, const uint16_t* z, const float* gamma,
+                               float eps, void* work, void* y, uint16_t* out, int64_t T, void* stream,
+                               GdnGate act, int v_heads);
+
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void gdn_prompt_warm();
 }  // namespace basalt::kernels
