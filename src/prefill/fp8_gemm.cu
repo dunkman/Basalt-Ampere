@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "basalt/kernels/fp8_mma.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::fp8 {
@@ -338,7 +339,7 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
             }
     }
 }
-#elif BASALT_CUDA_CC >= 89
+#else
 constexpr int BT = 64, BR = 128, BK = 64, ST = 2;
 constexpr int WT = 2, WR = 2, NT = WT * WR * 32;
 constexpr int WTOK = BT / WT, WROW = BR / WR;
@@ -362,13 +363,6 @@ struct AdaArgs {
     int nseg, ntok, k_cols, tok_tiles, epi;
 };
 
-__device__ __forceinline__ void mma_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1, unsigned a2,
-                                         unsigned a3, unsigned b0, unsigned b1) {
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
 __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(su(dst)), "l"(src), "r"(n) : "memory");
 }
@@ -440,7 +434,7 @@ __global__ void __launch_bounds__(NT) gemm_kernel_ada(const __grid_constant__ Ad
             for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr)
-                    mma_e4m3(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3],
+                    kernels::e4m3::mma_scaled(acc[mt][mr][0], acc[mt][mr][1], acc[mt][mr][2], acc[mt][mr][3],
                              a[mt][0], a[mt][1], a[mt][2], a[mt][3], b_frag[mr][0], b_frag[mr][1]);
         }
         __syncthreads();
@@ -454,7 +448,7 @@ __global__ void __launch_bounds__(NT) gemm_kernel_ada(const __grid_constant__ Ad
         for (int h = 0; h < 2; ++h) {
             const int tk = tok0 + wtk * WTOK + mt * 16 + (lane >> 2) + h * 8;
             if (tk >= p.ntok) continue;
-            const float as = __ldg(p.a_scale + tk);
+            const float as = __ldg(p.a_scale + tk) * kernels::e4m3::kProductScale;
             float* orow = static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld;
             __nv_bfloat16* brow = static_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld;
 #pragma unroll
@@ -700,7 +694,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         gemm_kernel<false><<<(unsigned) (tiles * p.tok_tiles), NT, SMEM, (cudaStream_t) stream>>>(p);
     ck("gemm");
 }
-#elif BASALT_CUDA_CC >= 89
+#else
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
@@ -733,12 +727,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     else
         gemm_kernel_ada<false><<<(unsigned) (tiles * p.tok_tiles), NT, 0, (cudaStream_t) stream>>>(p);
     ck("gemm");
-}
-#else
-void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi, void* stream) {
-    (void) seg; (void) nseg; (void) w_cols; (void) act; (void) rows; (void) epi; (void) stream;
-    basalt::log::error("basalt", "prefill fp8 requires sm_89 or higher");
-    std::exit(1);
 }
 #endif
 

@@ -21,17 +21,7 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
     const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    uint64_t n_layers = nl->u64();
-    const basalt::core::Json* nn = kv->get(arch->s + ".nextn_predict_layers");
-    if (nn != nullptr && nn->type == T::Int && !nn->neg) {
-        const uint64_t nextn = nn->u64();
-        const basalt::core::Json* iv = kv->get(arch->s + ".full_attention_interval");
-        uint64_t interval = arch->s == "qwen4exp" ? 4 : 0;
-        if (iv != nullptr && iv->type == T::Int && !iv->neg) interval = iv->u64();
-        if (nextn > 0 && n_layers > nextn && (interval == 0 || (n_layers - nextn) % interval == 0))
-            n_layers -= nextn;
-    }
-    return arch->s + "-" + std::to_string(n_layers) + "x" + std::to_string(ne->u64());
+    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
@@ -91,9 +81,8 @@ std::optional<int> prepare_input_options(Options& o) {
         return 2;
     }
     if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
+        basalt::log::error("basalt generate", "--kv must be fp16, int8, nvfp4, k8v4 or k8v5");
         return 2;
     }
     return std::nullopt;
@@ -138,42 +127,6 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
                              "session, which a layer split does not have; run them on one GPU (--gpu 0)");
         return 2;
     }
-    if (!o.loop_path.empty()) {
-        if (o.loopcd_ref != "first" && o.loopcd_ref != "penult") {
-            basalt::log::error("basalt generate", "--loopcd-ref must be 'first' or 'penult', got '%s'",
-                               o.loopcd_ref.c_str());
-            return 2;
-        }
-        if (!std::isfinite(o.loopcd_omega)) {
-            basalt::log::error("basalt generate", "--loopcd-omega must be finite");
-            return 2;
-        }
-        if (!std::isfinite(o.loopcd_outlier_thresh) || o.loopcd_outlier_thresh < 0.0f) {
-            basalt::log::error("basalt generate", "--loopcd-outlier-thresh must be finite and >= 0");
-            return 2;
-        }
-        if (o.loop_depth != 0 && o.loop_depth < 2) {
-            basalt::log::error("basalt generate", "--loop-depth must be >= 2 (or 0 for adapter default)");
-            return 2;
-        }
-        if (multi_gpu || o.gpus.mode == basalt::program::GpuMode::Split || o.gpus.diag_same) {
-            basalt::log::error("basalt generate", "--loop currently requires single-GPU execution without layer split");
-            return 2;
-        }
-        if (o.batch > 1) {
-            basalt::log::error("basalt generate", "--loop does not support --batch > 1 yet");
-            return 2;
-        }
-        if (o.no_capture || o.gpu_only_full || o.gpu_stages || o.stage_timing || o.graph_only || o.no_pool) {
-            basalt::log::error("basalt generate", "--loop does not support --no-capture, --gpu-only-full, "
-                               "--gpu-stages, --stage-timing, --graph-only, or --no-pool");
-            return 2;
-        }
-        if (!o.serve && o.prefill_chunk <= 0 && o.tokens.size() > 1) {
-            basalt::log::error("basalt generate", "--loop with multi-token CLI prompt requires batched --prefill");
-            return 2;
-        }
-    }
 
     return std::nullopt;
 }
@@ -187,9 +140,9 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 }
 
 bool normalize_speculation_options(Options& o) {
-    // --serve (or --loop) with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and
-    // every step is a one-token window through the verify path.
-    const bool no_spec = (o.serve || !o.loop_path.empty()) && o.spec < 2;
+    // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
+    // is a one-token window through the verify path.
+    const bool no_spec = o.serve && o.spec < 2;
     if (no_spec) {
         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
         o.suffix_draft = 0;

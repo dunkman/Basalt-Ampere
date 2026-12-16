@@ -146,8 +146,8 @@ class Qwen4Exp(Arch):
             lic["quantized_by"] = kv["general.quantized_by"]
         return lic
 
-    def check(self, kv, own, tensors=None):
-        if kv.get("general.architecture") != "qwen4exp" or not tensors:
+    def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
+        if kv is not None and kv.get("general.architecture") != "qwen4exp":
             return
         t = tensors.get(PLE_TENSOR)
         if t is None:

@@ -135,7 +135,8 @@ void Runtime::stats_tick(bool force) {
     int64_t total = 0;
     std::vector<uint8_t> homes;
     std::vector<uint32_t> routed;
-    if (expert_map(total, homes, routed)) out += ConsoleStats::map_line(total, homes, routed);
+    if (expert_map(total, homes, routed)) out += ConsoleStats::map_line("experts", total, homes, routed);
+    else if (weight_map(total, homes, routed)) out += ConsoleStats::map_line("weights", total, homes, routed);
     std::string cards;
     for (const CardFacts& c : card_facts()) {
         char bus[32] = {}, gbps[32] = "-";
@@ -197,10 +198,7 @@ Flow Runtime::dispatch() {
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
-        if (!asleep) {
-            vram_commit_sweep();
-            kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
-        }
+        if (!asleep) kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
@@ -239,14 +237,6 @@ Flow Runtime::dispatch() {
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
         enc_command(line);
-        return Flow::next;
-    }
-    if (line.rfind("PROBE", 0) == 0) {   // between requests, not a request (basalt-probe's commands)
-        std::string perr;
-        if (batch_on()) perr = "PROBE: not while batch slots are decoding";
-        else probe_command(line, perr);
-        if (!perr.empty()) std::printf("ERR %s\n", perr.c_str());
-        std::fflush(stdout);
         return Flow::next;
     }
     if (line.rfind("VRAM", 0) == 0) {   // between requests, not a request

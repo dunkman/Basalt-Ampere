@@ -1,7 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "../cli/loop_adapter.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -28,7 +27,7 @@ int weights(Context& context) {
     // and every expert (what the RAM and VRAM checks below weigh; the start's total is what its pass places).
     uint64_t model_bytes = 0, expert_total_bytes = 0, cuda0_fixed_bytes = 0;   // the latter: all but the cache fill
     for (int64_t l = 0; l < g.n_layers; ++l)
-        expert_total_bytes += (uint64_t) g.n_expert * basalt::kernels::cpu::expert_layout().blob_bytes(l);
+        expert_total_bytes += basalt::kernels::cpu::expert_layout().layer_total_bytes(l);
     // The default expert mode copies every expert into RAM and keeps it there, so a machine that cannot hold them
     // would swap until it froze.  Refuse before anything is allocated.  (A shared arena may already be in RAM.)
     if (!o.mmap_experts && o.shared_expert_arena.empty()) {
@@ -62,20 +61,8 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
-        uint64_t df_sec = srcs.dflash2.bytes;
-        if (const basalt::core::Json* dfm = context.model_file->meta().get("dflash2")) {
-            if (const basalt::core::Json* ts = dfm->get("tensors")) {
-                const basalt::core::Json* cb = ts->get("candidate_selector.predecessor_codebook");
-                if (cb == nullptr) cb = ts->get("selector.pred");
-                const basalt::core::Json* b = cb ? cb->get("bytes") : nullptr;
-                if (b != nullptr && b->type == basalt::core::Json::Type::Int && !b->neg &&
-                    b->u64() > 0 && b->u64() % 256 == 0 && b->u64() < df_sec / 2) {
-                    df_sec -= 2 * b->u64();
-                }
-            }
-        }
         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
-                                                            basalt::models::qwen4exp::window_rows(o), df_sec,
+                                                            basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
                                                             head_bytes);
     }
     // the DMTP drafter's bytes: the full-attention rings hold the context ceiling, capped at 262144 cells (v1)
@@ -93,6 +80,8 @@ int weights(Context& context) {
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
+        context.cuda0_post_sessions_bytes =
+            mtp_bytes + (multi_gpu ? (draft_head ? head_bytes : 0) : head_bytes) + df_bytes + dm_bytes;
         cuda0_fixed_bytes = pool_bytes + dense_bytes + head_bytes + (draft_head ? head_bytes : 0) + mtp_bytes + df_bytes +
                             dm_bytes +
                             dense_i8.bytes(0, i8_hi, true) +
@@ -227,13 +216,6 @@ int weights(Context& context) {
         std::string ce;
         if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
             basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
-            return 2;
-        }
-    }
-    if (!o.loop_path.empty()) {
-        std::string le;
-        if (!cli::load_loop_adapter(o, g, le)) {
-            basalt::log::error("basalt generate", "loop adapter: %s", le.c_str());
             return 2;
         }
     }

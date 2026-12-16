@@ -2,7 +2,7 @@
 # Included right after project() by the root project and by the standalone tools/vision configuration.
 #
 #   BASALT_ARM64    ON when the target is Arm64: the CPU kernels are NEON. OFF on x86-64 (AVX2 / AVX-512).
-#   BASALT_CUDA_CC  89 (Ada Lovelace), 120 (discrete Blackwell), or 121 (integrated Blackwell).
+#   BASALT_CUDA_CC  86 (Ampere), 89 (Ada Lovelace), 120 (discrete Blackwell), or 121 (integrated Blackwell).
 #                   It follows CMAKE_CUDA_ARCHITECTURES, which defaults to 121 on Arm64 and 120 elsewhere. The two are
 #                   independent: -DCMAKE_CUDA_ARCHITECTURES=120 on Arm64 builds for a discrete card in an Arm machine.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$" OR "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}" MATCHES "^ARM64")

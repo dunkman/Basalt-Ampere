@@ -1,9 +1,7 @@
-"""Tests for legacy_pack.py: hc_fp8 -> hc8, dense_i8/head_i8 -> gguf_extra Q8_0, dflash2 tensors -> dflash2/data,
-and the dense.index / mtp index row additions, on a synthetic mini qwen4exp pack.
+"""HC8, Q8_0 and drafter preservation on a synthetic Qwen4 pack.
 
     python3 -m unittest discover -s tools/convert -p 'test_legacy_pack.py'"""
 import json
-import struct
 import sys
 import tempfile
 import unittest
@@ -15,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import hc8 as H  # noqa: E402
 import legacy_pack as LP  # noqa: E402
-from model_file import ModelFile, ModelWriter  # noqa: E402
+from model_file import ModelFile, ModelWriter, Stream, append_sections, undo_append  # noqa: E402
 
 # tiny geometry: 2 layers, hc 2 x embd 64 = dim 128, low_rank 32
 LAYERS, HC_N, EMBD, LR = 2, 2, 64, 32
@@ -29,16 +27,11 @@ def bf16_bits(f32):
 
 def fp8_encode(w):
     """float32 matrix -> (E4M3FN codes, bf16 row scales), the hc_fp8 rounding (scale = RNE(amax/448))."""
-    r, c = w.shape
     amax = np.abs(w).max(axis=1)
     scale = (amax / 448.0).astype(np.float32)
     scale_bf16 = bf16_bits(scale)
     scale_f = (scale_bf16.astype(np.uint32) << 16).view(np.float32)
     x = w / np.where(scale_f > 0, scale_f, 1.0)[:, None]
-    # nearest E4M3FN code: search the table
-    codes = np.empty(x.shape, np.uint8)
-    for i in range(256):
-        pass
     # vectorized nearest via the decode table (ties to even code is not required here; tests use exact values)
     table = LP.E4M3.copy()
     table[np.isnan(table)] = np.inf
@@ -48,7 +41,7 @@ def fp8_encode(w):
     return codes, scale_bf16
 
 
-def make_pack(dirpath: Path) -> Path:
+def make_pack(dirpath: Path, scale_type="fp32"):
     rng = np.random.default_rng(7)
     path = dirpath / "mini.basalt"
     w = ModelWriter(str(path))
@@ -120,7 +113,6 @@ def make_pack(dirpath: Path) -> Path:
         nm = pre + "block_inject_weight.weight"
         inj_mats["mtp." + nm] = rnd(HC_N, DIM)
         mtp_add(nm, inj_mats["mtp." + nm])
-    # pad mtp/dense past the largest placeholder row (lr*dim*2 bytes at offset 0 must stay in bounds)
     mtp_add("fc_embedding.weight", rnd(LR, DIM))
     mtext = "\n".join(mindex) + "\n"
 
@@ -128,7 +120,7 @@ def make_pack(dirpath: Path) -> Path:
     di8_blob = bytearray()
     di8_tensors = {}
     di8_mats = {}
-    for nm, (o, i) in ((f"blk.0.attn_gate.weight", (128, EMBD)), ("blk.1.ssm_out.weight", (EMBD, 128))):
+    for nm, (o, i) in (("blk.0.attn_gate.weight", (128, EMBD)), ("blk.1.ssm_out.weight", (EMBD, 128))):
         wmat = rnd(o, i)
         scale = (np.abs(wmat).max(axis=1) / 127.0).astype(np.float32)
         codes = np.clip(np.rint(wmat / np.where(scale > 0, scale, 1)[:, None]), -127, 127).astype(np.int8)
@@ -137,7 +129,8 @@ def make_pack(dirpath: Path) -> Path:
         soff = len(di8_blob)
         di8_blob.extend(np.zeros((-soff) % 256, np.uint8).tobytes())
         soff = len(di8_blob)
-        di8_blob.extend(scale.astype("<f4").tobytes())
+        scale = scale.astype("<f2" if scale_type == "fp16" else "<f4")
+        di8_blob.extend(scale.tobytes())
         di8_blob.extend(np.zeros((-len(di8_blob)) % 256, np.uint8).tobytes())
         di8_tensors[nm] = {"offset": coff, "in": i, "out": o, "scales_offset": soff, "scales_zero": 0}
         di8_mats[nm] = (codes, scale)
@@ -152,7 +145,7 @@ def make_pack(dirpath: Path) -> Path:
     hblob.extend(hscale.astype("<f4").tobytes())
 
     # dflash2 tensors-format with 2 targets
-    targets = [1, 3]
+    targets = [0, 1]
     df_blob = bytearray()
     df_tensors = {}
 
@@ -163,7 +156,6 @@ def make_pack(dirpath: Path) -> Path:
         df_tensors[name] = {"shape": shape, "offset": off, "bytes": len(raw), "type": dtype}
 
     fc = rnd(EMBD, EMBD * len(targets))
-    # fc stored Q8_0 in this pack shape? the fixture stores BF16 fc split per rules; store Q8_0 via legacy dequant path:
     df_add("fc.weight", bf16_bits(fc), "BF16", list(fc.shape))
     df_add("hidden_norm.weight", bf16_bits(rnd(1, EMBD)).ravel(), "BF16", [EMBD])
     df_add("norm.weight", bf16_bits(rnd(1, EMBD)).ravel(), "BF16", [EMBD])
@@ -190,7 +182,7 @@ def make_pack(dirpath: Path) -> Path:
         "tensors": {},
         "hc_fp8": {"section": "hc_fp8", "bytes": len(blob), "align": 256, "scale": "bf16",
                     "codes": "E4M3FN [rows][cols] row-major", "scales": "BF16 [rows]", "tensors": fp8_tensors},
-        "dense_i8": {"section": "dense_i8", "bytes": len(di8_blob), "tensors": di8_tensors},
+        "dense_i8": {"section": "dense_i8", "bytes": len(di8_blob), "scale": scale_type, "tensors": di8_tensors},
         "head_i8": {"section": "head_i8", "bytes": len(hblob), "in": EMBD, "out": 16, "align": 256,
                     "scales_offset": hsoff, "scale": "fp32"},
         "dflash2": {"section": "dflash2", "format": "tensors", "layers": 2, "block": 8,
@@ -235,10 +227,13 @@ class TestLegacyPack(unittest.TestCase):
         LP.add_legacy_pack(a, self.die)
 
     def test_full_adaptation(self):
+        original = ModelFile(str(self.pack))
+        df = json.loads(original.read("meta"))["dflash2"]
+        drafter = original.read("dflash2")
         self.adapt()
         m = ModelFile(str(self.pack))
         meta = json.loads(m.read("meta"))
-        for sec in ("hc8", "gguf_extra", "dflash2/data", "dense.index", "mtp/dense.index"):
+        for sec in ("hc8", "gguf_extra", "dflash2", "dense.index", "mtp/dense.index"):
             self.assertTrue(m.verify(sec), sec)
         # hc8 covers every required matrix
         table = H.read_table(m.read("hc8"))
@@ -255,11 +250,10 @@ class TestLegacyPack(unittest.TestCase):
             self.assertEqual(t["type_id"], 8)
             self.assertEqual(t["section"], "gguf_extra")
         self.assertEqual(meta["tensors"]["output.weight"]["section"], "gguf_extra")
-        # dflash2 fork schema
-        self.assertEqual(meta["dflash2"]["section"], "dflash2/data")
-        self.assertEqual(meta["dflash2"]["target_layer_ids"], [1, 3])
-        self.assertIn("fc.0.weight", meta["dflash2"]["tensors"])
-        self.assertIn("blk.0.attn_q.weight", meta["dflash2"]["tensors"])
+        self.assertEqual(meta["dflash2"], df)
+        self.assertEqual(m.read("dflash2"), drafter)
+        self.assertNotIn("dflash2/data", m.names())
+        self.assertNotIn("hc_fp8", meta)
         # index rows added
         di = m.read("dense.index").decode()
         self.assertIn("blk.0.hc_attn_down.weight", di)
@@ -278,13 +272,106 @@ class TestLegacyPack(unittest.TestCase):
         inj = self.mats["inj"]["blk.0.hc_attn_inject.weight"]
         self.assertEqual(table["blk.0.hc_attn_inject.weight"][3], H.quantize(bf16_bits(inj)))
 
-    def test_idempotent_second_run(self):
-        self.adapt()
-        size1 = self.pack.stat().st_size
-        # second run: hc8/gguf_extra/dflash2 already present -> no-op appends; must not die
+    def test_repack_without_fp8_or_hc8(self):
+        original = ModelFile(str(self.pack))
+        fp8 = json.loads(original.read("meta"))["hc_fp8"]["tensors"]
+        raw = original.read("hc_fp8")
         self.adapt()
         m = ModelFile(str(self.pack))
-        self.assertTrue(all(m.verify(n) for n in m.names()))
+        pools = {key: m.read(key) for key in ("dense", "mtp/dense")}
+        indices = m.read("dense.index"), m.read("mtp/dense.index")
+        copied = H.section(lambda sec, off, n: pools[sec][off:off + n], *indices)
+        self.assertEqual(copied, m.read("hc8"))
+        seen = set()
+        for name, section, off, size, _, r, c in H._matrices(*indices):
+            if name not in fp8:
+                continue
+            t = fp8[name]
+            codes = np.frombuffer(raw, np.uint8, r * c, t["codes"]).reshape(r, c)
+            sc = np.frombuffer(raw, "<u2", r, t["scales"])
+            expected = bf16_bits(LP.E4M3[codes] * (sc.astype(np.uint32) << 16).view(np.float32)[:, None])
+            self.assertEqual(pools[section][off:off + size], expected.tobytes(), name)
+            seen.add(name)
+        self.assertEqual(seen, set(fp8))
+
+    def test_old_adapter_output_is_refused_before_writing(self):
+        for what in ("DFlash 2", "MTP"):
+            with self.subTest(what=what):
+                w = ModelWriter(str(self.pack))
+                meta = {"gguf_kv": {"general.architecture": "qwen4exp"}}
+                if what == "DFlash 2":
+                    meta["dflash2"] = {"section": "dflash2/data", "target_layer_ids": [1]}
+                else:
+                    w.add_bytes("mtp/dense.index", b"fc_embedding.weight q8_0 32 32 0 1088\n"
+                                b"mlp_hyper_connection.input_mix_weight_down.weight bf16 1 32 0 64\n")
+                w.add_bytes("meta", json.dumps(meta).encode())
+                w.close()
+                before = self.pack.read_bytes()
+                with self.assertRaisesRegex(AssertionError, what):
+                    self.adapt()
+                self.assertFalse(self.undo.exists())
+                self.assertEqual(self.pack.read_bytes(), before)
+
+    def test_rollback_refuses_a_later_edit_and_a_corrupt_backup(self):
+        self.adapt()
+        adapted = self.pack.read_bytes()
+        later = self.dir / "later"
+        append_sections(str(self.pack), {"extra": b"x"}, b"{}", str(later))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            undo_append(str(self.pack), str(self.undo))
+        self.assertEqual(ModelFile(str(self.pack)).read("extra"), b"x")
+        undo_append(str(self.pack), str(later))
+        backup = self.undo / (b"mtp/dense".hex() + ".bin")
+        backup.write_bytes(b"truncated")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            undo_append(str(self.pack), str(self.undo))
+        self.assertEqual(self.pack.read_bytes(), adapted)
+
+    def test_projection_rows_match_one_shot_quantization(self):
+        for scale_type in ("fp16", "fp32"):
+            with self.subTest(scale=scale_type):
+                self.pack, self.mats = make_pack(self.dir, scale_type)
+                self.undo = self.dir / scale_type
+                self.adapt()
+                m = ModelFile(str(self.pack))
+                tensors = json.loads(m.read("meta"))["tensors"]
+                blob = m.read("gguf_extra")
+                for name, (codes, scale) in {**self.mats["di8"], "output.weight": self.mats["head"]}.items():
+                    rec = tensors[name]
+                    expected = LP.S.q8_0(codes.astype(np.float32) * scale.astype(np.float32)[:, None])
+                    self.assertEqual(blob[rec["offset"]:rec["offset"] + rec["bytes"]], expected, name)
+
+    def test_short_stream_keeps_original_pack(self):
+        before = self.pack.read_bytes()
+        changes = {"dense.index": b"changed", "gguf_extra": Stream(100, [b"short"])}
+        with self.assertRaisesRegex(ValueError, "unexpected size"):
+            append_sections(str(self.pack), changes, b"{}", str(self.undo), replace=("dense.index",))
+        self.assertEqual(self.pack.read_bytes(), before)
+
+    def test_both_tables_select_hc8_only_after_adaptation(self):
+        self.adapt()
+        table = ModelFile(str(self.pack)).read("hc8")
+        undo_append(str(self.pack), str(self.undo))
+        original = ModelFile(str(self.pack))
+        append_sections(str(self.pack), {"hc8": table}, original.read("meta"), str(self.dir / "both"))
+        before = self.pack.read_bytes()
+        self.undo = self.dir / "both-undo"
+        self.adapt()
+        m = ModelFile(str(self.pack))
+        self.assertNotIn("hc_fp8", json.loads(m.read("meta")))
+        self.assertEqual(m.read("hc8"), table)
+        self.assertEqual(m.sections["hc_fp8"], original.sections["hc_fp8"])
+        undo_append(str(self.pack), str(self.undo))
+        self.assertEqual(self.pack.read_bytes(), before)
+
+    def test_idempotent_second_run_and_rollback(self):
+        original = self.pack.read_bytes()
+        self.adapt()
+        adapted = self.pack.read_bytes()
+        self.adapt()
+        self.assertEqual(self.pack.read_bytes(), adapted)
+        undo_append(str(self.pack), str(self.undo))
+        self.assertEqual(self.pack.read_bytes(), original)
 
 
 if __name__ == "__main__":

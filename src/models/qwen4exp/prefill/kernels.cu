@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
+#include "basalt/kernels/fp8_mma.cuh"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
@@ -22,6 +23,8 @@
 #include "basalt/prefill/moe_fp4.hpp"
 
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 namespace basalt::prefill {
 using models::qwen4exp::kFlash;

@@ -4,6 +4,7 @@
 // other route; the host only says NaN).  Built with CUDA 13.2 or later this checks the direct instruction against the
 // fallback; built with 13.0 or 13.1 both sides are the fallback and the host values check it.  Exit 77 without a GPU.
 #include "basalt/kernels/narrow_bf16.cuh"
+#include "basalt/kernels/ue4m3.cuh"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -18,6 +19,10 @@ namespace bk = basalt::kernels;
 namespace {
 
 constexpr int kN = 1 << 16;
+
+__global__ void nvfp4_scales(unsigned* got) {
+    got[threadIdx.x] = bk::ue4m3_f16x2(threadIdx.x);
+}
 
 // i: two E4M3 bytes
 __global__ void e4m3(unsigned* got, unsigned* alt) {
@@ -86,6 +91,18 @@ int main() {
         cudaMalloc(&alt, 4 * kN * sizeof(unsigned)) != cudaSuccess)
         return 77;
     std::vector<unsigned> g(4 * kN), a(4 * kN);
+
+    nvfp4_scales<<<1, 256>>>(got);
+    if (cudaMemcpy(g.data(), got, 256 * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+    for (unsigned i = 0; i < 256; ++i) {
+        const unsigned mag = i & 0x7f;
+        const __half_raw h = __float2half(mag == 0x7f ? 0.0f : e4m3f(mag));
+        const unsigned pair = unsigned(h.x) * 0x10001u;
+        if (g[i] != pair) {
+            std::printf("FAIL: NVFP4 scale 0x%02x: got 0x%08x want 0x%08x\n", i, g[i], pair);
+            return 1;
+        }
+    }
 
     e4m3<<<kN / 256, 256>>>(got, alt);
     if (cudaMemcpy(g.data(), got, kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||

@@ -30,7 +30,7 @@ bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
 
 bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index, Layout& l, std::string& error) {
     if (!valid_extent(st, upto, error)) return false;
-    if (st.kv_hybrid && ((st.kv_mode != 0 && st.kv_mode != 1) || st.kv_q4 || st.kv_int8 || st.kv_k8v5)) {
+    if (st.kv_hybrid && (st.kv_mode != 0 || st.kv_q4 || st.kv_int8 || st.kv_k8v5)) {
         error = "conversation snapshot: hybrid K8V4 requires an identity layout and distinct format flags";
         return false;
     }
@@ -56,7 +56,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V
     // (KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
-    // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
+    // (NVFP4 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 ? 16 : 0;
     l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated,
          cells, pooled, s.page_size, 0, 0, 0, 0, 0};
@@ -90,9 +90,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
-    if (st.kv_hybrid)
-        return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
-                nullptr, st.idx_pooled};
+    if (st.kv_hybrid) return {st.k_q, st.v_q4, st.k_scale, nullptr, st.idx_pooled};
     if (st.kv_k8v5)
         return {host ? st.host.k_q80 : st.k_q80, host ? st.host.v_q51 : st.v_q51, nullptr, nullptr, st.idx_pooled};
     if (st.kv_q4)

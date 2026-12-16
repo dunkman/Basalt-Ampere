@@ -716,10 +716,10 @@ class FromExl3Test(unittest.TestCase):
         w.add_bytes("hc8", b"h")
         extra_meta = {}
         if hc_fp8 or one_copy:
-            for n, b in (("dense_i8", b"8"), ("head_i8", b"H"), ("hc_fp8", b"F"), ("mtp/dense", b"M"), ("mtp/experts", b"X"),
-                         ("mtp/draft_vocab", b"V")):
+            for n, b in (("dense_i8", b"8"), ("head_i8", b"H"), ("hc_fp8", b"F"), ("mtp/experts", b"X"), ("mtp/draft_vocab", b"V")):
                 w.add_bytes(n, b)
-            w.add_bytes("mtp/dense.index", "".join(f"{n} bf16 1 8 0 16\n" for n in mtp_index).encode())
+            w.add_bytes("mtp/dense", b"M" * max(1, 16 * len(mtp_index)))
+            w.add_bytes("mtp/dense.index", "".join(f"{n} bf16 1 8 {i * 16} 16\n" for i, n in enumerate(mtp_index)).encode())
             norm = DENSE["blk.0.attn_norm.weight"].ne
             extra_meta = {"dense_i8": {"tensors": {}}, "head_i8": {"in": 32}, "mtp": {"from": "checkpoint mtp.*"},
                           "hc_fp8": {"tensors": {"blk.0.attn_norm.weight": {"rows": norm[1], "cols": norm[0]},
@@ -850,7 +850,7 @@ class FromExl3Test(unittest.TestCase):
 
     def test_an_hc_fp8_base_keeps_its_mtp_layer_and_not_its_other_forms(self):
         make_ngram(self.ck / E.NGRAM_FILE, k=3)
-        base = self.base(hc_fp8=True, mtp_index=[MTP_NORM, MTP_MIX])   # --hc-fp8 without --one-copy: the layer's own copies
+        base = self.base(hc_fp8=True, mtp_index=[MTP_MIX, MTP_NORM])   # a real matrix may start at byte zero
         out, log = self.convert(base)
         self.assertNotIn(convert.mtp_lost_note("base.basalt"), log)
         self.assertEqual(sorted(ModelFile(str(out)).names()),

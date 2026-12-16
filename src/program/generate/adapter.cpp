@@ -61,17 +61,7 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* nl = kv->get(prefix + ".block_count");
     const basalt::core::Json* ne = kv->get(prefix + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    uint64_t n_layers = nl->u64();
-    const basalt::core::Json* nn = kv->get(prefix + ".nextn_predict_layers");
-    if (nn != nullptr && nn->type == T::Int && !nn->neg) {
-        const uint64_t nextn = nn->u64();
-        const basalt::core::Json* iv = kv->get(prefix + ".full_attention_interval");
-        uint64_t interval = arch->s == "qwen4exp" ? 4 : 0;
-        if (iv != nullptr && iv->type == T::Int && !iv->neg) interval = iv->u64();
-        if (nextn > 0 && n_layers > nextn && (interval == 0 || (n_layers - nextn) % interval == 0))
-            n_layers -= nextn;
-    }
-    return arch->s + "-" + std::to_string(n_layers) + "x" + std::to_string(ne->u64());
+    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
 }
 
 int fatal_start_error(const std::string& text) {
@@ -474,7 +464,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.rope = o.rope;
         lreq.route = o.route;
         lreq.kv_resident = o.kv_resident;
-        lreq.kv_pool = o.kv_pool;
+        lreq.kv_floor = o.kv_floor;
         lreq.diag_rows = o.diag_rows;
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
