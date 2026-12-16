@@ -251,15 +251,19 @@ inline int64_t mtp_vocab(const Model& m) {
     return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
 }
 
+// a one-row window writes the GDN state after its row into the other buffer (SessionState::gdn_alt): the cluster
+// recurrence does; the split one below sm_90 does not, and the commit keeps the row instead
+inline constexpr bool kOneRowAlt = BASALT_CUDA_CC >= 90;
+
 struct SessionState {
     cudaStream_t stream = nullptr;
     cudaStream_t side = nullptr;                  // the GDN commit, beside the block drafter
     cudaEvent_t fork = nullptr, join = nullptr;   // the commit's start (after the window) and end
     Arena arena;
     float* gdn = nullptr;                        // per GDN layer: state [S][h_v][S], then conv history [C][3]
-    // the other state buffer: a one-row window writes its state after the row there (alt_ready), and keeping the row
-    // swaps the two instead of committing.  Every window graph reads the state where it was captured: wg[1] holds the
-    // graphs captured while gdn was the second buffer
+    // the other state buffer (kOneRowAlt; null otherwise): a one-row window writes its state after the row there
+    // (alt_ready), and keeping the row swaps the two instead of committing.  Every window graph reads the state where it
+    // was captured: wg[1] holds the graphs captured while gdn was the second buffer
     float* gdn_alt = nullptr;
     float* gdn_first = nullptr;                  // the buffer gdn started as
     bool alt_ready = false;
