@@ -323,6 +323,13 @@ int main() {
     // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
     // wraps
     {
+        constexpr uint64_t mib = 1ull << 20;
+        CHECK(prompt_floor(700, false, true) == 128 * mib);
+        CHECK(prompt_floor(64, false, true) == 64 * mib);
+        CHECK(prompt_floor(700, true, true) == 700 * mib);
+        CHECK(prompt_floor(0, true, true) == 0);
+        CHECK(prompt_floor(700, false, false) == 1724 * mib);
+        CHECK(prompt_floor(700, true, false) == 1724 * mib);
         CHECK(own_buffers_fit(1000, 100, 500));   // room to spare
         CHECK(own_buffers_fit(1000, 100, 900));   // exactly fits: need == free - reserve
         CHECK(!own_buffers_fit(1000, 100, 901));  // one byte over

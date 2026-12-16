@@ -275,6 +275,13 @@ bool QfnEngine::finish_loan_return(bool wait, std::string& e) {
     return false;
 }
 
+// In a single session the prompt's KV is already backed. No other slot can grow
+// while its scratch is live. Return it before decode and leave the persistent
+// cache and KV reserves unchanged. An explicit operator reserve always wins.
+uint64_t QfnEngine::read_floor() const {
+    return prompt_floor(o.vram_reserve_mib, o.vram_reserve_given, !multi_gpu && o.batch <= 1);
+}
+
 // What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
 uint64_t QfnEngine::read_room_wanted(int64_t tokens) {
@@ -293,7 +300,7 @@ uint64_t QfnEngine::read_room_wanted(int64_t tokens) {
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    const uint64_t floor = read_floor();
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -381,12 +388,14 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         if (!keep_loan && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
-            const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+            using Prefill = basalt::prefill::Prefill;
+            auto bytes = [&](int64_t rows) { return Prefill::bytes_needed(rt_.g, *p.ses, rows); };
+            int64_t own_chunk = want;
+            const uint64_t full_need = bytes(want);
+            uint64_t need = full_need;
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
-            const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
-            // the headroom the slots' cells and any other allocation need while the read runs
-            const uint64_t own_floor = reserve + rt_.kOwnHeadroom;
+            const uint64_t own_floor = rt_.read_floor();
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
@@ -394,7 +403,23 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 void* ptr = nullptr;
                 mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
-                const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
+                auto fits = [&](uint64_t n) { return own_buffers_fit(free_b, own_floor, n); };
+                // A full GPU cache has no missing experts to stream. Spend less on
+                // copy staging before changing GEMM shapes. Only a fresh, bare
+                // auto read may change chunk boundaries, never a replay or split.
+                if (mem_read && !fits(need) && !beside_ && !rt_.multi_gpu && rt_.o.batch <= 1 &&
+                    p.cache->slots() >= rt_.g.n_layers * rt_.g.n_expert && ring_now > rt_.kRingDecoding) {
+                    Prefill::set_ring_depth(rt_.kRingDecoding);
+                    need = bytes(want);
+                    if (!fits(need) && rt_.o.prefill_auto_fit && !fixed_chunk && !head_tok && !resumed_chunk) {
+                        const int64_t limit = engine_local::biggest_chunk(want, [&](int64_t t) { return fits(bytes(t)); });
+                        if (limit >= rt_.kBesideChunkFloor) {
+                            own_chunk = serve_loans::one_card_chunks(tokens, limit, false, true).first;
+                            need = bytes(own_chunk);
+                        }
+                    }
+                }
+                const bool room = mem_read && fits(need);
                 bool kept = false;
                 if (room) {
                     kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;
@@ -404,9 +429,6 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                     p.own = ptr;
                     p.own_bytes = need;
                     rt_.repro_prompt_note(p.cache, (uint64_t) need);
-                    basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
-                                         "GiB of memory of its own and lends no cache slot",
-                                      (double) need / 1073741824.0);
                 }
             }
             if (p.own != nullptr) {   // the region holds this chunk: the layout sits on it
@@ -418,8 +440,9 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                     if (!refill_one(p, e)) return false;
                     rt_.res_upload();
                 }
-                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != ring_now) {
-                    if (!p.sp->relayout(want, p.own, need, e)) {
+                const int own_ring = (int) Prefill::ring_slots_for(own_chunk);
+                if (!p.own_now || own_chunk != p.sp->chunk() || p.sp->ring_depth() != own_ring) {
+                    if (!p.sp->relayout(own_chunk, p.own, need, e)) {
                         // the layout did not bind on the region: the read lends cache slots below
                         basalt::log::warn("basalt batch", "a read cannot lay its buffers "
                                              "out in memory of its own (%s): lending cache slots", e.c_str());
@@ -431,17 +454,23 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                     }
                 }
                 if (p.own_now) {
+                    if (mem_read)
+                        basalt::log::info("basalt batch", "a read keeps its buffers in %.2f GiB of memory of its own "
+                            "and lends no cache slot (chunk %lld -> %lld, ring %d -> %d, free %llu MiB, floor %llu MiB, slots %lld)",
+                            (double) need / 1073741824.0, (long long) want, (long long) own_chunk, ring_now, own_ring,
+                            (unsigned long long) (free_b >> 20), (unsigned long long) (own_floor >> 20), (long long) p.cache->slots());
                     p.lent_chunk = 0;
                     continue;   // nothing is lent: no table entry moves, nothing to upload, no slot to move out
                 }
             }
-            // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
+            // A failed fit, allocation or bind falls back to the original loan's exact layout.
+            Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
             if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
             basalt::log::info("basalt batch", "a read lends cache slots for a part of "
                                  "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
                                  "of it stays free",
-                              (long long) tokens, (long long) want, (double) need / 1073741824.0,
+                              (long long) tokens, (long long) want, (double) full_need / 1073741824.0,
                               (double) free_b / 1073741824.0, (double) own_floor / 1073741824.0);
         }
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
