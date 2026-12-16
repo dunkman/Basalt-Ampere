@@ -183,6 +183,8 @@ bool norm(int hv, bool bench) {
         saturated += std::fabs(f) > 65504.f;
         bad += !std::isfinite(f) || val[i] != half_bits(std::clamp(f, -65504.f, 65504.f));
     }
+    int outside = 0;
+    double worst_ref = 0, worst_got = 0;
     // The changed operation is the closing norm and store, given BF16 recurrent output.
     for (int i = 0; i < t * v; i += 128) {
         double ss = 0;
@@ -195,7 +197,17 @@ bool norm(int hv, bool bench) {
             double zv = from_bf(z[i + j]);
             double u = from_bf(pre[i + j]) * inv * g[j] * zv / (1. + std::exp(-zv));
             const float got = from_half(val[i + j]);
-            cpu.add(got, std::clamp(u, -65504., 65504.));
+            const double target = std::clamp(u, -65504., 65504.);
+            // Half an FP16 subnormal step is an absolute bound near zero.
+            // A relative-only test cannot cover the rounding of those values.
+            if (std::abs(got - target) > .005 * std::abs(target) + 0x1p-25)
+                ++outside;
+            const auto previous = cpu.relative;
+            cpu.add(got, target);
+            if (cpu.relative > previous) {
+                worst_ref = target;
+                worst_got = got;
+            }
             prior.add(got, from_half(half_bits(std::clamp(from_bf(ref[i + j]), -65504.f, 65504.f))));
         }
     }
@@ -208,7 +220,8 @@ bool norm(int hv, bool bench) {
         });
         std::printf("GDN recurrence including norm %.2f us\n", us);
     }
-    return bad == 0 && saturated > 0 && cpu.relative < .005;
+    std::printf("GDN outside bound=%d max relative at FP64 %.10g, FP16 %.10g\n", outside, worst_ref, worst_got);
+    return bad == 0 && saturated > 0 && outside == 0;
 }
 } // namespace
 int main(int argc, char** argv) {
