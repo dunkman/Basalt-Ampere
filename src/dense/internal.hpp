@@ -261,9 +261,9 @@ struct SessionState {
     cudaEvent_t fork = nullptr, join = nullptr;   // the commit's start (after the window) and end
     Arena arena;
     float* gdn = nullptr;                        // per GDN layer: state [S][h_v][S], then conv history [C][3]
-    // the other state buffer: a one-row window writes its state after the row there (alt_ready), and keeping the row
-    // swaps the two instead of committing.  Every window graph reads the state where it was captured: wg[1] holds the
-    // graphs captured while gdn was the second buffer
+    // the other state buffer (kOneRowAlt; null otherwise): a one-row window writes its state after the row there
+    // (alt_ready), and keeping the row swaps the two instead of committing.  Every window graph reads the state where it
+    // was captured: wg[1] holds the graphs captured while gdn was the second buffer
     float* gdn_alt = nullptr;
     float* gdn_first = nullptr;                  // the buffer gdn started as
     bool alt_ready = false;
