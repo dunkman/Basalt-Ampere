@@ -84,6 +84,14 @@ struct Prefill::Run::Chunk {
     bool ple_rows();
     bool start_stream();
     bool publish_route(int64_t layer);
+    // Cache capacity alone is insufficient: a prompt loan can invalidate slots.
+    bool layer_resident(int64_t layer) const {
+        if (!m.host_res || !m.cache) return false;
+        const int32_t* slots = m.host_res + layer * g.n_expert;
+        for (int64_t e = 0; e < g.n_expert; ++e)
+            if (slots[e] < 0 || slots[e] >= m.cache->slots()) return false;
+        return true;
+    }
     bool layer(int64_t l);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
