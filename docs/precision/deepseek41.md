@@ -107,6 +107,28 @@ only when what it replaces there has gone unused 1,280 lookups longer than the m
 within noise against BF16 (100 chunks, homes main card 35, second card 45, RAM 304): KLD 0.27971 with the any-longer rule and 0.27944
 with the margin, paired by chunk -0.00027 (95% CI -0.00199 to +0.00144), top-1 83.89% and 83.77% (-0.12 points, -0.32 to +0.07).
 
+## The drafter's dense rows
+
+The DSpark drafter's dense tensors go through `native_mmvq`. The 1017 packs store them as Q8_0. The 1214 packs store 25 of
+them as MXFP8 (`fc.weight`, the attention projections, the shared-expert gate and up) and two further tensors as BF16; a
+build with no kernel for either refuses the pack at load (`fc.weight has a type no decode kernel reads`).
+
+An MXFP8 row is 4 UE8M0 scales then 128 E4M3 codes in 132 bytes per 128 values; a BF16 row is the values themselves. Both
+run on `mma.m16n8k16` from exact operands, the E4M3 codes and the int8 activations as f16 and the BF16 values and the int8
+activations as bf16: two products per 32-value block from zero, then `d_x d_w` into one of four fp32 chains, and the chains
+added in one fixed order (`src/kernels/cuda/native_mmvq_mx.cu`). Every conversion is exact, so a block's product is the
+block's exact dot up to the fp32 accumulation.
+
+Against the double-precision sum of the exact weight values times the exact quantized activations, at the drafter's own
+shapes and the projections above (`tests/kernels/mmvq_mx_parity`, one card): worst 3.3e-08 to 9.9e-08 of each sum's
+magnitude against the 2^-20 bound, over 1280x5120, 512x5120, 4096x1280, 256x4224, 15360x5120, 5120x512 and 5120x2304 for
+MXFP8 and 1024x5120, 128x160 and 256x4192 for BF16. A T-column call is bitwise equal to its single-column calls at every T
+from 1 to 40, so no row depends on the batch or the column tile.
+
+Drafting over those rows does not change output: at temperature 0 on a fixed prompt, 128 tokens come out byte for byte what
+`--spec 0` produces, five cards in peer mode and the same placement. Decode runs 88.3 tok/s against 57.1 (`--spec 8`
+against `--spec 0`; five RTX 3090 at 285 W each, 262144 context, one request at a time).
+
 ## Against llama.cpp
 
 Basalt's kernels are its own ports of the same graph. Per-layer tensors on the same weights, relative RMS: router logits 1e-7 (decode),
