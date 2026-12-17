@@ -134,6 +134,10 @@ bool report(const char* what, bool same) {
 }  // namespace
 
 int main() {
+#if BASALT_CUDA_CC < 89
+    std::printf("bf16_chunk_test: the FP8 prefill stack requires sm_89 or higher; skipped\n");
+    return 77;
+#endif
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     bool ok = true;

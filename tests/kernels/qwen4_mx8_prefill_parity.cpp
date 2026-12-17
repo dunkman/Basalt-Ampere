@@ -178,6 +178,10 @@ int bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 89
+    std::printf("qwen4_mx8_prefill_parity: the MXFP8 prefill path requires sm_89 or higher; skipped\n");
+    return 77;
+#endif
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");

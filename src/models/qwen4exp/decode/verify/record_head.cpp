@@ -4,6 +4,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -11,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <algorithm>
@@ -23,7 +26,7 @@ using namespace verify_detail;
 bool Verifier::WindowRecorder::head() {
     using namespace basalt::kernels;
     // ---- the head, T columns, and the argmax of each
-    stamp(v_.n_steps_, 0);
+    stamp(g.n_layers, 0);
     {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
@@ -76,9 +79,10 @@ bool Verifier::WindowRecorder::head() {
         for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
             if (v_.df_layers_[k] + 1 == g.n_layers) {
                 taps_last = true;
-                cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.head_mixed_,
-                                  (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) T,
-                                  cudaMemcpyDeviceToDevice, cs);
+                if (v_.df_tap_hc_mean_)
+                    hc_mean_f32_strided(Rt(0), v_.df_taps_ + k * N, v_.df_ld_, N, (int) HC, T, cs);
+                else
+                    copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
             }
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
@@ -97,9 +101,15 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.head_->i8() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
-                    w8a8_head(v_.head_->i8(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
+                    // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
+                    // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
+                    if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
+                        i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
+                                  v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    else
+                        i8p_head(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_, cs);
                 } else if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input first (the screen's wave fills the card, so a post launched beside it
@@ -159,7 +169,7 @@ bool Verifier::WindowRecorder::head() {
         sp.temperature = 0.0f;
         sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
     }
-    stamp(v_.n_steps_, 1);
+    stamp(g.n_layers, 1);
     return true;
 }
 

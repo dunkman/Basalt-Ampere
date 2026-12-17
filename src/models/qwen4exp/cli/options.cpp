@@ -90,12 +90,6 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
-    if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, q4_0, nvfp4, k8v4 or k8v5");
-        return 2;
-    }
     return std::nullopt;
 }
 
@@ -138,58 +132,32 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
                              "session, which a layer split does not have; run them on one GPU (--gpu 0)");
         return 2;
     }
-    if (!o.loop_path.empty()) {
-        if (o.loopcd_ref != "first" && o.loopcd_ref != "penult") {
-            basalt::log::error("basalt generate", "--loopcd-ref must be 'first' or 'penult', got '%s'",
-                               o.loopcd_ref.c_str());
-            return 2;
-        }
-        if (!std::isfinite(o.loopcd_omega)) {
-            basalt::log::error("basalt generate", "--loopcd-omega must be finite");
-            return 2;
-        }
-        if (!std::isfinite(o.loopcd_outlier_thresh) || o.loopcd_outlier_thresh < 0.0f) {
-            basalt::log::error("basalt generate", "--loopcd-outlier-thresh must be finite and >= 0");
-            return 2;
-        }
-        if (o.loop_depth != 0 && o.loop_depth < 2) {
-            basalt::log::error("basalt generate", "--loop-depth must be >= 2 (or 0 for adapter default)");
-            return 2;
-        }
-        if (multi_gpu || o.gpus.mode == basalt::program::GpuMode::Split || o.gpus.diag_same) {
-            basalt::log::error("basalt generate", "--loop currently requires single-GPU execution without layer split");
-            return 2;
-        }
-        if (o.batch > 1) {
-            basalt::log::error("basalt generate", "--loop does not support --batch > 1 yet");
-            return 2;
-        }
-        if (o.no_capture || o.gpu_only_full || o.gpu_stages || o.stage_timing || o.graph_only || o.no_pool) {
-            basalt::log::error("basalt generate", "--loop does not support --no-capture, --gpu-only-full, "
-                               "--gpu-stages, --stage-timing, --graph-only, or --no-pool");
-            return 2;
-        }
-        if (!o.serve && o.prefill_chunk <= 0 && o.tokens.size() > 1) {
-            basalt::log::error("basalt generate", "--loop with multi-token CLI prompt requires batched --prefill");
-            return 2;
-        }
-    }
 
     return std::nullopt;
 }
 
+const char* kv_streaming_error(const std::string&, int64_t resident) {
+    if (resident < 0) return "--kv-resident must be >= 0";
+    return nullptr;
+}
+
 std::optional<int> validate_kv_streaming(const Options& o) {
-    if (o.kv_resident < 0) {
-        basalt::log::error("basalt generate", "--kv-resident must be >= 0");
+    if (const char* reason = kv_streaming_error(o.kv, o.kv_resident)) {
+        basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }
     return std::nullopt;
 }
 
+std::optional<int> lookup_window(const CommonOptions& o) {
+    if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
+    return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
+}
+
 bool normalize_speculation_options(Options& o) {
-    // --serve (or --loop) with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and
-    // every step is a one-token window through the verify path.
-    const bool no_spec = (o.serve || !o.loop_path.empty()) && o.spec < 2;
+    // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
+    // is a one-token window through the verify path.
+    const bool no_spec = o.serve && o.spec < 2;
     if (no_spec) {
         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
         o.suffix_draft = 0;
@@ -199,9 +167,9 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+    if (const auto width = lookup_window(o)) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
+        o.spec = *width;
     }
     return no_spec;
 }

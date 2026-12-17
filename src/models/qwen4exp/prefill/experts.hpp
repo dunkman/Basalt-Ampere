@@ -85,7 +85,6 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::ahead_n)& ahead_n = chunk.ahead_n;
     decltype(Chunk::guess_for)& guess_for = chunk.guess_for;
     decltype(Chunk::normed)& normed = chunk.normed;
-    decltype(Chunk::cur_step)& cur_step = chunk.cur_step;
     int64_t l;
     // The Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
@@ -102,7 +101,9 @@ struct Prefill::Run::Chunk::Experts {
     // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
-    const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
+    const bool fused_nat = use_mmq && stream_all && lay.native &&
+                           fused::native_supported(mmq_gt, mmq_dt, mmq_ut, lay.fmt[(size_t) l].n_embd,
+                                                   lay.fmt[(size_t) l].n_ff);
     const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
@@ -197,7 +198,6 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::ahead_n)& ahead_n = experts.ahead_n;
     decltype(Experts::guess_for)& guess_for = experts.guess_for;
     decltype(Experts::normed)& normed = experts.normed;
-    decltype(Experts::cur_step)& cur_step = experts.cur_step;
     decltype(Experts::chunk)& chunk = experts.chunk;
     decltype(Experts::l)& l = experts.l;
     decltype(Experts::lay)& lay = experts.lay;

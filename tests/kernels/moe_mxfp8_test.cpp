@@ -60,6 +60,10 @@ void fill_blocks(std::vector<uint8_t>& buf, uint64_t seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 89
+    std::printf("moe_mxfp8_test: the MXFP8 path requires sm_89 or higher; skipped\n");
+    return 77;
+#endif
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
 

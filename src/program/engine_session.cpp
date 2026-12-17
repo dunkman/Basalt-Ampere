@@ -116,8 +116,14 @@ bool Engine::start(const std::string& engine_bin, const std::vector<std::string>
         }
     }
     follower.stop(false);
-    err = "the engine exited before READY" + engine_failure(log_path);
-    reap();
+    const int status = reap();
+    const std::string log_error = engine_failure(log_path);
+    err = "the engine exited before READY";
+    if (!log_error.empty()) err += log_error;
+    else {
+        const std::string diagnostic = basalt::platform::child_exit_diagnostic(status);
+        if (!diagnostic.empty()) err += ": " + diagnostic;
+    }
     return false;
 }
 
@@ -211,6 +217,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             d.decode_ms = std::atof(f[4].c_str());
             d.accepted = std::atoll(f[5].c_str());
             d.offered = std::atoll(f[6].c_str());
+            if (f.size() >= 13) d.prompt_ms += std::atof(f[12].c_str());
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {
@@ -296,6 +303,13 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
     return e == std::string::npos ? std::string() : plan_answer.substr(b, e - b);
 }
 
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format) {
+    const size_t at = plan_answer.find("\"supported\":[");
+    if (at == std::string::npos) return false;
+    const size_t end = plan_answer.find(']', at);
+    return end != std::string::npos && plan_answer.find("\"" + format + "\"", at) < end;
+}
+
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
     const std::string arch = plan_field(plan_answer, "arch");
     if (arch.empty()) return dir;
@@ -311,13 +325,17 @@ std::string fixture_vocab_refusal(int64_t max_id, int64_t n_vocab, const std::st
            "data/bench/<arch>, or give --fixtures)";
 }
 
-std::string default_engine(const std::string& self, const std::string& built) {
+std::string default_beside(const std::string& self, const std::string& name, const std::string& built) {
     if (!self.empty()) {
         const std::filesystem::path p(self);
-        const std::string beside = (p.parent_path() / ("basalt" + p.extension().string())).string();
+        const std::string beside = (p.parent_path() / (name + p.extension().string())).string();
         if (basalt::platform::path_executable(beside)) return beside;
     }
     return built;
+}
+
+std::string default_engine(const std::string& self, const std::string& built) {
+    return default_beside(self, "basalt", built);
 }
 
 std::string default_fixtures(const std::string& root, const std::string& built) {
@@ -338,10 +356,11 @@ std::string community_refusal(const std::vector<std::string>& extra, const std::
            " would make the row incomparable";
 }
 
-void Engine::reap() {
+int Engine::reap() {
     // wait for it, up to the time a normal exit needs, then let go whether or not it ended
-    (void) basalt::platform::child_wait(child_.child, 10000);
+    const int status = basalt::platform::child_wait(child_.child, 10000);
     finish_reap();
+    return status;
 }
 
 void Engine::finish_reap() {
