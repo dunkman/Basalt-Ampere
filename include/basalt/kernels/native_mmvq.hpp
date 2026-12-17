@@ -155,9 +155,19 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
 
+// MXFP8 (type 46: block_mxfp8 rows, 4 UE8M0 scales then 128 E4M3 codes in 132 bytes per 128 values; n_in a multiple of
+// 128) and BF16 (type 30: rows of n_in BF16 values, n_in a multiple of 32, the weights 8-byte aligned) on tensor cores:
+// each 32-value block's exact dot with the Q8_1 block on mma.m16n8k16 (E4M3 codes and int8 values as f16, BF16 values
+// and int8 values as bf16), times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a
+// multiple of 16, any ncols; every column bitwise equal to a single-column call.
+void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, void* stream);
+void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y,
+                      int n_in, int n_out, int ncols, void* stream);
+
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q3_K=11, Q4_K=12, Q5_K=13,
-// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
+// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42, BF16=30, MXFP8=46. Unsupported IDs throw in the byte-count
 // and launch helpers; only the
 // capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;
