@@ -24,7 +24,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512 };
+enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512, Avx512Base };
 
 const char* mode_name(Mode m) {
     switch (m) {
@@ -32,6 +32,7 @@ const char* mode_name(Mode m) {
         case Mode::Avx2Vnni: return "AVX2-vnni";
         case Mode::Avx2Disp: return "AVX2";
         case Mode::Avx512: return "AVX512";
+        case Mode::Avx512Base: return "AVX512-base";
     }
     return "";
 }
@@ -44,6 +45,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::mxfp4_256_gu_rows_vnni(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx512Base: cpu::mxfp4_512_gu_rows_base(w, stride, up, n, glu, act, nt, out, r0, r1); break;
         }
     } else {
         switch (m) {
@@ -51,6 +53,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::mxfp4_256_down_rows_vnni(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_down_rows(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_down_rows(w, stride, n, act, nt, out, r0, r1); break;
+            case Mode::Avx512Base: cpu::mxfp4_512_down_rows_base(w, stride, n, act, nt, out, r0, r1); break;
         }
     }
 }
@@ -67,6 +70,24 @@ double swiglu_d(const cpu::SwiGlu& glu, double g, double u) {
         u = std::max(std::min(u, (double) glu.limit), -(double) glu.limit);
     }
     return (g / (1.0 + std::exp(-g))) * u;
+}
+
+// Avx512Base runs where ggml's AVX-512 dot (a VNNI build) may not: its bitwise reference is its own single-token rows,
+// and on a CPU with VNNI the VNNI build's rows too, which they must equal bit for bit.
+int base_reference(bool gate, const uint8_t* w, size_t stride, size_t up, int n, const void* const* act, int T,
+                   std::vector<std::vector<float>>& ref, int rows, const cpu::SwiGlu& glu) {
+    int bad = 0;
+    std::vector<float> vnni(rows);
+    for (int t = 0; t < T; ++t) {
+        float* o1[1] = {ref[t].data()};
+        run_mode(Mode::Avx512Base, gate, w, stride, up, n, act + t, 1, o1, 0, rows, glu);
+        if (cpu::cpu_avx512_ok()) {
+            float* v1[1] = {vnni.data()};
+            run_mode(Mode::Avx512, gate, w, stride, up, n, act + t, 1, v1, 0, rows, glu);
+            if (std::memcmp(vnni.data(), ref[t].data(), (size_t) rows * sizeof(float))) ++bad;
+        }
+    }
+    return bad;
 }
 
 int check(int n, int rows, bool gate, bool edge_scales, Mode mode, const cpu::SwiGlu& glu = {}) {
@@ -120,7 +141,9 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, const cpu::Sw
             exp_scale[t][r] = gate ? std::max(std::abs(expected[t][r]), std::abs(da * db)) : std::abs(da);
         }
     }
-    if (gate && glu.gelu) {
+    if (mode == Mode::Avx512Base) {
+        bad += base_reference(gate, weights.data(), stride, up, n, act, T, ref, rows, glu);
+    } else if (gate && glu.gelu) {
         // gelu's g + 0.044715*g^3 contracts to FMA inside AVX2/AVX-512 TUs; compare bitwise against this mode's
         // single-token run (token-count, offset and row-slice invariance) while checking against double precision below.
         for (int t = 0; t < T; ++t) {
@@ -320,6 +343,7 @@ int main(int argc, char** argv) {
     std::vector<Mode> modes = {Mode::Avx2Base, Mode::Avx2Disp};
     if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni);
     if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
+    if (cpu::cpu_avx512_base_ok()) modes.push_back(Mode::Avx512Base);
 
     int bad = 0;
     for (Mode m : modes) {
