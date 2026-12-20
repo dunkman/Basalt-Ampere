@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
@@ -84,7 +85,11 @@ struct Prefill::Run::Chunk {
     bool ple_rows();
     bool start_stream();
     bool publish_route(int64_t layer);
-    bool layer(int64_t l);
+    bool layer(size_t step);
+    bool loop_in();
+    bool loop_keep(float* dst);   // R's FP32 rows into `dst` (the anchor or M)
+    bool lora(int target, const float* x, int64_t ldx, float* y, int64_t ldy);   // false (err set) when it fails
+    bool no_lora(int target);   // false (err set) when this step has a LoRA on the target
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
@@ -133,6 +138,9 @@ struct Prefill::Run::Chunk {
     const int64_t T, p0;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
+    std::vector<core::LoopStep> steps;   // the chunk's layer visits (loop_hooks.hpp): each layer once without the looped adapter
+    size_t step_i = 0;
+    const core::LoopStep* cur = nullptr;
     int64_t qsa_index = 0, gdn_index = 0;
     int64_t cur_step = 0;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry

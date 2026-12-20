@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -47,6 +48,11 @@ struct SlotsArena {
 };
 
 }  // namespace
+
+/// The QSA state slots a batch window carries: the model's layers plus the looped adapter's extra visits.
+inline int64_t batch_qsa_slots(const ModelGeometry& g, const model::loop::Adapter* loop) {
+    return g.n_qsa_layers() + loop_extra_qsa(g, loop, 0, g.n_layers);
+}
 
 uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t) {
     return slots > 0 ? SlotsArena(g, slots, plan_rows(g, ss, max_t)).bytes : 0;
@@ -98,10 +104,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     batch_stream_ = false;
-    for (int64_t l = lb_; l < le_; ++l) {
-        if (!is_qsa_layer(*g_, l)) continue;
-        int64_t qi = 0;
-        for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
+    for (const auto& visit : steps_) {
+        if (visit.qsa_slot < 0) continue;
+        const int64_t qi = visit.qsa_slot;
         int mode0 = -1;   // slot 0's K/V format code for this QSA layer
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
@@ -146,12 +151,14 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         std::vector<float*> ph((size_t) S);
         for (int64_t i = 0; i < S; ++i) ph[(size_t) i] = slots[(size_t) i]->ple_hist;
         basalt::core::device_copy(d_ple_slots_, ph.data(), (size_t) S * sizeof(float*), cudaMemcpyHostToDevice);
+        const int64_t nQ = batch_qsa_slots(*g_, ss_->loop);
         d_qslots_.assign((size_t) nQ, nullptr);
-        QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + at.qslots);
-        for (int64_t l = lb_; l < le_; ++l) {
-            if (!is_qsa_layer(*g_, l)) continue;
-            int64_t qi = 0;
-            for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
+        QsaSegSlot* dev = (QsaSegSlot*) ((uint8_t*) d + at.qslots);   // main's scratch offset table
+        std::vector<char> qseen((size_t) nQ, 0);
+        for (const auto& visit : steps_) {   // the looped adapter's visits, plain layers without one
+            if (visit.qsa_slot < 0 || (size_t) visit.qsa_slot >= qseen.size() || qseen[(size_t) visit.qsa_slot]) continue;
+            qseen[(size_t) visit.qsa_slot] = 1;
+            const int64_t qi = visit.qsa_slot;
             std::vector<QsaSegSlot> hs((size_t) S);
             for (int64_t i = 0; i < S; ++i) {
                 const QsaState& st = slots[(size_t) i]->qsa_states[qi];

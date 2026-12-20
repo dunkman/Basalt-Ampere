@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/model/flag_defaults.hpp"
+#include "basalt/model/loop/flags.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
@@ -55,6 +57,8 @@ struct CommonOptions {
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
     basalt::model::RouteFlags route;
+    /// --loop-adapter, --loop-passes: taken by the models with loop hooks (basalt/model/loop/flags.hpp)
+    basalt::model::loop::LoopFlags loop;
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = 0;
@@ -173,6 +177,7 @@ struct CommonOptions {
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
     int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
+    std::string kv_disk;   ///< --kv-disk: the file the KV cache spills to; empty = VRAM only
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
     /// its copy off the card until its files are written).  A conversation whose image is larger is not written.
     int64_t conversation_cache_disk_queue_mib = 4096;

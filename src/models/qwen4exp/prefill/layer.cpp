@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
@@ -33,7 +34,30 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
     return true;
 }
 
-bool Prefill::Run::Chunk::layer(int64_t l) {
+bool Prefill::Run::Chunk::layer(size_t step) {
+    step_i = step;
+    cur = &steps[step];
+    const int64_t l = cur->layer;
+    const bool cache_1x = ss.loop != nullptr && ss.loop->config().cache_1x && m.state_img != nullptr;
+    auto state_image = [&](bool capture, int which) -> bool {
+        const size_t half = (size_t) (m.state_img_gdn + m.state_img_qsa);
+        uint8_t* gdn = m.state_img + (size_t) which * half;
+        uint8_t* qsa = gdn + m.state_img_gdn;
+        const basalt::model::loop::Config& lc = ss.loop->config();
+        std::string e;
+        const bool ok = capture
+                            ? basalt::kernels::loop_state_capture(ss, g, lc, ss.layer_lo, ss.layer_hi, p0, nullptr, 0, (int) T,
+                                                                  m.T, gdn, qsa, m.cs, e)
+                            : basalt::kernels::loop_state_restore(ss, g, lc, ss.layer_lo, ss.layer_hi, p0, nullptr, 0, (int) T,
+                                                                  m.T, gdn, qsa, m.cs, e);
+        if (!ok) err = e;
+        return ok;
+    };
+    if (cache_1x && cur->state_save_pre && !state_image(true, 0)) return false;
+    if (cache_1x && cur->state_restore_pre && !state_image(false, 0)) return false;
+    bool lr = false;
+    for (int target = 0; target < core::kLoopTargets; ++target)
+        lr = lr || core::loop_lora(ss.loop, *cur, target) != nullptr;
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
@@ -127,9 +151,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
-            if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
+            if (owner.df_layers_[k] + 1 == l && (!core::loop_runs(ss.loop, LB, LE) ||
+                (step > 0 && steps[step - 1].layer == owner.df_layers_[k] && steps[step - 1].final))) tap = (int) k;
+        // the FP32 rows: the taps and the looped adapter's LoRAs, and the BF16 path's FFN half; the int8 path's FFN half
+        // reads mixed_h (m.mixed32())
+        float* mixed32 = tap < 0 && !lr ? nullptr : m.mixed;
         m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
         if (bf)

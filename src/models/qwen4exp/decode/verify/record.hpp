@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include <string>
 #include <vector>
 
@@ -29,12 +30,29 @@ struct Verifier::WindowRecorder {
     bool post(int64_t step);
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
     bool layer_tail(int64_t step);                    // after the layer's output: the last layer's write, a control vector
+    bool state_snapshot(size_t k, bool capture, int which);   // --loop-cache-1x: pre/post snapshots of the core slots
+    bool has_lora() const {
+        for (int target = 0; target < kLoopTargets; ++target)
+            if (loop_lora(v_.lp_, *cur, target)) return true;
+        return false;
+    }
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t step, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (step * kProfPer + i), cs);
     }
     bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
+    // the looped adapter: the visit's LoRA for `target`, if it has one, added to y (each target its own scratch); false
+    // (err set) when it fails
+    bool lora(int target, const float* x, int64_t ldx, float* y, int64_t ldy) const {
+        const kernels::LoopLora* w = loop_lora(v_.lp_, *cur, target);
+        if (w == nullptr) return true;
+        std::string ke;
+        if (kernels::loop_lora_rows(*w, x, ldx, y, ldy, T, lora_tmp(target), cs, ke)) return true;
+        err = std::string("verify loop: the ") + kLoopTargetNames[target] + " LoRA: " + ke;
+        return false;
+    }
+    float* lora_tmp(int target) const { return v_.lora_tmp_ + (size_t) target * MT * v_.lora_rank_; }
     int64_t step_phys(int64_t step) const {
         const auto& la = kernels::loop_adapter();
         return la.loaded() ? la.step(step).phys_layer : step;
@@ -82,6 +100,8 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_k = nullptr;
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
+    const std::vector<LoopStep>& steps = v_.steps_;   // the window's layer visits (loop_hooks.hpp): each layer once without the looped adapter
+    const LoopStep* cur = nullptr;   // the step pre/post record
     int64_t gdn_first = -1;
     int64_t step_lo = 0, step_hi = 0, cur_step = 0;
     bool cur_pending = false;

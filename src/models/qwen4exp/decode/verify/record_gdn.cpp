@@ -2,11 +2,16 @@
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/models/qwen4exp/kernels/native_gdn_preprocess.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -36,6 +41,44 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     float* hb = v_.h_L_ + (size_t) gi * MT * C;
     float* gate = v_.gate_L_ + (size_t) gi * MT * HV;
     float* beta = v_.beta_L_ + (size_t) gi * MT * HV;
+    // the adapter's ssm_out term adds to the projection's output, from the gated/normalized y the recurrence wrote
+    const auto lora_ssm_out = [&] {
+        return !basalt::kernels::lora_has_module(basalt::kernels::kLoraSsmOut) ||
+               basalt::kernels::lora_apply(l, basalt::kernels::kLoraSsmOut, v_.y_, false, ZV, v_.bo_, N, n, cs, err);
+    };
+    const auto lora_qkv = [&](cudaStream_t qs) {
+        return !basalt::kernels::lora_has_module(basalt::kernels::kLoraAttnQkvGate) ||
+               basalt::kernels::lora_apply_range(l, basalt::kernels::kLoraAttnQkvGate, 0, C, xm, false, N, qkv, C,
+                                                 n, qs, err);
+    };
+    const auto lora_z = [&](cudaStream_t zs) {
+        return !basalt::kernels::lora_has_module(basalt::kernels::kLoraAttnQkvGate) ||
+               basalt::kernels::lora_apply_range(l, basalt::kernels::kLoraAttnQkvGate, C, ZV, xm, false, N, v_.z_, ZV,
+                                                 n, zs, err);
+    };
+    const bool lora_ab = basalt::kernels::lora_has_module(basalt::kernels::kLoraSsmBetaAlpha);
+    const auto lora_ab_and_gates = [&](float* alpha_tmp, float* beta_raw, float* gate_out, float* beta_out) -> bool {
+        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, alpha_tmp, HV, N, HV, n, cs);
+        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, beta_raw, HV, N, HV, n, cs);
+        if (!basalt::kernels::lora_apply_range(l, basalt::kernels::kLoraSsmBetaAlpha, 0, HV, xm, false, N, beta_raw,
+                                               HV, n, cs, err) ||
+            !basalt::kernels::lora_apply_range(l, basalt::kernels::kLoraSsmBetaAlpha, HV, HV, xm, false, N, alpha_tmp,
+                                               HV, n, cs, err))
+            return false;
+        if (beta_out != beta_raw) {
+            if (cudaMemcpyAsync(beta_out, beta_raw, (size_t) n * HV * sizeof(float), cudaMemcpyDeviceToDevice, cs) !=
+                cudaSuccess) {
+                err = "verify: beta copy failed";
+                return false;
+            }
+        }
+        for (int t = 0; t < n; ++t) {
+            native_gdn_beta_gate(beta_out + (size_t) t * HV, HV, cs);
+            native_gdn_gate(alpha_tmp + (size_t) t * HV, (const float*) wdt->data, (const float*) wsa->data,
+                            gate_out + (size_t) t * HV, HV, cs);
+        }
+        return true;
+    };
     PdlScope ps(pdl);   // the layer's GDN kernels, after the hc read
     if (gs_split) {   // CUDA0's key heads in place (dec_gdn_rec's head map); the peer's arrive in the combine
         const GsLayer& GL = v_.gs_layers_[(size_t) (gi - gdn_first)];
@@ -48,6 +91,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.k0 = 0; ra.nk = v_.gs_nk0_; ra.qkv_out = qkv;
+        ra.y = basalt::kernels::lora_loaded() ? v_.y_ : nullptr;
 #if BASALT_CUDA_CC >= 90
         dec_gdn_rec(ra, n, cs);
 #else
@@ -81,6 +125,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.o = v_.y_; ra.single_in_place = true;
+        ra.y = basalt::kernels::lora_loaded() ? v_.y_ : nullptr;
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         if (z_fork) {
             cudaEventRecord(v_.ev_fork_, cs);
@@ -88,7 +133,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_cs_);
             cudaEventRecord(v_.ev_join_, v_.sh_cs_);
         }
-        dec_gdn_gates(ra, n, v_.gab_, cs);
+        if (basalt::kernels::lora_has_module(basalt::kernels::kLoraSsmBetaAlpha)) {
+            if (!lora_ab_and_gates(gate, v_.gab_ + (size_t) n * HV, v_.gab_, v_.gab_ + (size_t) n * HV)) return false;
+        } else {
+            dec_gdn_gates(ra, n, v_.gab_, cs);
+        }
         if (pair_ok) {
             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C, wg->native_type, wg->native_data,
                                    v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
@@ -96,6 +145,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
             if (!z_fork) dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         }
+        if (!lora_qkv(cs) || !lora_z(cs)) return false;
         dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, kVerifySegMaxT), n, cs, nullptr, 0, 0,
                               v_.gab_, !z_fork);
         if (z_fork) {
@@ -103,6 +153,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dec_gdn_rec_norm(ra, n, cs);
         }
         out_proj();
+        if (!lora_ssm_out()) return false;
         return true;
     }
     // conv, gates, recurrence, gated norm and the output's q8_1 in dec_gdn_rec's one or two launches; at
@@ -114,7 +165,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // put in the window
     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                          ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
-    const int gdnf = ((!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) && dec_gdn_rec_supported((int) N) && (v_.batch_rec_ || n <= kVerifySegMaxT))
+    const int gdnf = (!lora_ab && (!v_.batch_rec_ || (BASALT_CUDA_CC >= 90 && pair_ok)) && dec_gdn_rec_supported((int) N) &&
+                      (v_.batch_rec_ || n <= kVerifySegMaxT))
                          ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra_in) {
 #if BASALT_CUDA_CC >= 90
@@ -128,12 +180,16 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
 #endif
     };
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
-    auto gdnf_z_side = [&] {
+    auto gdnf_z_side = [&]() -> bool {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(v_.sh_cs_, v_.ev_fork_, 0);
-        PdlScope pz(pdl, true);
-        dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_cs_);
+        {
+            PdlScope pz(pdl, true);
+            dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_cs_);
+            if (!lora_z(v_.sh_cs_)) return false;
+        }
         cudaEventRecord(v_.ev_join_, v_.sh_cs_);
+        return true;
     };
     if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
     // qkv and z in one dense_tc_pair launch for every window width, then the
@@ -146,6 +202,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             PdlScope pp(pdl);   // after the hc read or the q8_1 kernel
             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C,
                                    wg->native_type, wg->native_data, v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
+            if (!lora_qkv(cs) || !lora_z(cs)) return false;
         }
         for (int i = 2; i <= 5; ++i) stamp(cur_step, i);
         DecRecArgs ra;
@@ -154,6 +211,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
+        ra.y = basalt::kernels::lora_loaded() ? v_.y_ : nullptr;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
         {
             PdlScope pr(pdl);
@@ -161,6 +219,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         }
         stamp(cur_step, 6);
         out_proj();
+        if (!lora_ssm_out()) return false;
         goto gdn_done;
     }
     const bool pk_z = (BASALT_CUDA_CC >= 90) && gdnf_fork && v_.sh_hi_ != nullptr && n <= 2;
@@ -170,9 +229,11 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         {
             PdlScope pz(pdl, true);
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_hi_);
+            if (!lora_z(v_.sh_hi_)) return false;
         }
         cudaEventRecord(v_.ev_join_, v_.sh_hi_);
         dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+        if (!lora_qkv(cs)) return false;
         stamp(cur_step, 2);
         DecRecArgs ra;
         ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
@@ -180,6 +241,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
+        ra.y = basalt::kernels::lora_loaded() ? v_.y_ : nullptr;
         cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
         {
@@ -188,10 +250,12 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         }
         stamp(cur_step, 6);
         out_proj();
+        if (!lora_ssm_out()) return false;
         goto gdn_done;
     }
-    if (gdnf_fork && gdnf == 3) gdnf_z_side();
+    if (gdnf_fork && gdnf == 3 && !gdnf_z_side()) return false;
     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
+    if (!lora_qkv(cs)) return false;
     stamp(cur_step, 2);
     if (gdnf) {
         DecRecArgs ra;
@@ -201,8 +265,9 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
+        ra.y = basalt::kernels::lora_loaded() ? v_.y_ : nullptr;
         if (gdnf_fork) {
-            if (gdnf == 2) gdnf_z_side();
+            if (gdnf == 2 && !gdnf_z_side()) return false;
             ra.o = v_.y_;
             dec_gdn_rec_split(ra, n, cs);
             for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
@@ -211,8 +276,10 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dec_gdn_rec_norm(ra, n, cs);
             stamp(cur_step, 6);
             out_proj();
+            if (!lora_ssm_out()) return false;
         } else {
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+            if (!lora_z(cs)) return false;
             for (int i = 3; i <= 5; ++i) stamp(cur_step, i);
 #if BASALT_CUDA_CC >= 90
             dec_gdn_rec(ra, n, cs);
@@ -233,11 +300,16 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     } else
     gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, 0);
     stamp(cur_step, 3);
-    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                 (const float*) wsa->data, gate, beta, (int) N, (int) HV,
-                 n, cs);
+    if (lora_ab) {
+        if (!lora_ab_and_gates(v_.gab_, beta, gate, beta)) return false;
+    } else {
+        gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                     (const float*) wsa->data, gate, beta, (int) N, (int) HV,
+                     n, cs);
+    }
     stamp(cur_step, 4);
     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
+    if (!lora_z(cs)) return false;
     stamp(cur_step, 5);
     // the recurrence from the untouched state over tokens [0, T); outputs only for this group's
     if (v_.batch_rec_) {   // each segment's recurrence from its own slot's state
@@ -249,6 +321,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(cur_step, 6);
     native_quantize_q8_1(v_.y_, v_.xq_, (int) ZV, n, cs);
     out_proj();
+    if (!lora_ssm_out()) return false;
     gdn_done:;
     return true;
 }

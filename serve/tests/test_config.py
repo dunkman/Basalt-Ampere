@@ -622,7 +622,7 @@ class EveryOption(unittest.TestCase):
             if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
                 continue
             cli = [flag, "5"] if takes_value else [flag]
-            cfgv = 5 if takes_value else True
+            cfgv = "5" if flag == "--lora" else (5 if takes_value else True)
             _, _, _, cli_words = parse(cli)
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
             self.assertEqual(cli_words[:1], [flag], flag)

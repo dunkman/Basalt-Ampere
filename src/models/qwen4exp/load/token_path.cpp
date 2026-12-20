@@ -1,4 +1,6 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/tier_policy.hpp"
+#include "basalt/model/loop/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt_version.h"
 #include "context.hpp"
@@ -137,11 +139,18 @@ int token_path(Context& context) {
     // two flags that asked for it are gone (see the PR that removed them).
 
     basalt::log::info("basalt generate", "session is up (engine %s)", BASALT_VERSION);
+    const basalt::core::WeightRef* head_wo = wt.find("output.weight");
+    const int64_t head_vocab = head_wo != nullptr ? head_wo->ne1 : 0;
     auto run_head = [&](void* stream) -> bool {
-        if (!native_head.loaded())
-            return basalt::core::lm_head(wt, g, ss.block, d_logits, stream, err);
-        return basalt::core::lm_head_mix(wt, g, ss.block, stream, err) &&
-               native_head.run(ss.block.mixed, d_logits, stream, err);
+        if (!native_head.loaded()) {
+            if (!basalt::core::lm_head(wt, g, ss.block, d_logits, stream, err)) return false;
+        } else if (!basalt::core::lm_head_mix(wt, g, ss.block, stream, err) ||
+                   !native_head.run(ss.block.mixed, d_logits, stream, err)) {
+            return false;
+        }
+        return !basalt::kernels::lora_has_module(basalt::kernels::kLoraOutput) ||
+               basalt::kernels::lora_apply(-1, basalt::kernels::kLoraOutput, ss.block.mixed, false, g.n_embd,
+                                           d_logits, head_vocab, 1, stream, err);
     };
     float* d_emb = nullptr;
     if (cudaMalloc(&d_emb, (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -310,6 +319,9 @@ int token_path(Context& context) {
     context.peer = &peer;
     context.xpeers = &xpeers;
     context.peers = &peers;
+    // the looped adapter's core runs several times a token: the adaptive tier counts each visit's lookups, discounted by
+    // the layer's visits as Inkling's copies are
+    if (context.loop != nullptr) drive.d.usage_weight = basalt::core::policy::visit_weights(context.loop->config().visit_counts());
     context.drive = &drive;
     context.routing = &routing;
     context.gr = &gr;

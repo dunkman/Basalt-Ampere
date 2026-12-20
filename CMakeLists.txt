@@ -163,7 +163,8 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp
+                        src/model/loop/adapter.cpp src/model/loop/checkpoint.cpp src/model/loop/flags.cpp src/model/loop/kernels.cu src/model/loop/schedule.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
@@ -212,6 +213,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/control_vectors.cpp
+  src/models/qwen4exp/cli/lora.cpp
   src/models/qwen4exp/cli/loop_adapter.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/qfn_run.cpp)
@@ -276,6 +278,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_window_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_window_rows_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_window_rows_test COMMAND qwen4exp_window_rows_test)
+  # the --lora loader's name parser, per-module shapes and refusals, on synthetic adapters (host only; lora_upload stubbed)
+  add_executable(qwen4exp_lora_test tests/models/qwen4exp/cli/lora_test.cpp src/models/qwen4exp/cli/lora.cpp)
+  target_include_directories(qwen4exp_lora_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_lora_test PRIVATE artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_test COMMAND qwen4exp_lora_test)
   # the geometry a pack's metadata states: the two shapes, the refusals and the knobs (host only)
   add_executable(qwen4exp_meta_test tests/models/qwen4exp/meta_test.cpp)
   target_include_directories(qwen4exp_meta_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -321,6 +328,52 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_phase_sampler_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_phase_sampler_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_phase_sampler_test COMMAND qwen4exp_phase_sampler_test)
+
+  # the looped adapter: checkpoint save/load, the virtual schedule, and GPU kernel parity (CPU + GPU)
+  add_executable(loop_checkpoint_test tests/model/loop/checkpoint_test.cpp)
+  target_include_directories(loop_checkpoint_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(loop_checkpoint_test PRIVATE model warnings)
+  basalt_cpu_test(NAME loop_checkpoint_test COMMAND loop_checkpoint_test)
+
+  add_executable(loop_schedule_test tests/model/loop/schedule_test.cpp)
+  target_include_directories(loop_schedule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(loop_schedule_test PRIVATE model warnings)
+  basalt_cpu_test(NAME loop_schedule_test COMMAND loop_schedule_test)
+
+  add_executable(loop_kernels_parity tests/model/loop/kernels_parity.cpp)
+  target_include_directories(loop_kernels_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(loop_kernels_parity PRIVATE model CUDA::cudart ${_gpu_runtime_target})
+  basalt_gpu_test(NAME loop_kernels_parity COMMAND loop_kernels_parity)
+
+  add_executable(qwen4exp_loop_session_test tests/models/qwen4exp/loop_session_test.cpp)
+  target_include_directories(qwen4exp_loop_session_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_loop_session_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME qwen4exp_loop_session_test COMMAND qwen4exp_loop_session_test)
+
+  add_executable(qwen4exp_lora_decode_test tests/models/qwen4exp/lora_test.cpp)
+  target_include_directories(qwen4exp_lora_decode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_lora_decode_test PRIVATE model_qwen4exp artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_lora_decode_test COMMAND qwen4exp_lora_decode_test)
+
+  add_executable(prefill_qsa_lora_parity_test tests/models/qwen4exp/prefill/prefill_qsa_lora_parity_test.cpp)
+  target_include_directories(prefill_qsa_lora_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(prefill_qsa_lora_parity_test PRIVATE model_qwen4exp prefill_i8 warnings)
+  basalt_gpu_test(NAME prefill_qsa_lora_parity_test COMMAND prefill_qsa_lora_parity_test)
+
+  add_executable(gdn_prompt_lora_parity tests/models/qwen4exp/kernels/gdn_prompt_lora_parity.cpp)
+  target_include_directories(gdn_prompt_lora_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(gdn_prompt_lora_parity PRIVATE model_qwen4exp_kernels CUDA::cudart ${_gpu_runtime_target})
+  basalt_gpu_test(NAME gdn_prompt_lora_parity COMMAND gdn_prompt_lora_parity)
+
+  add_executable(qsa_prompt_lora_parity tests/models/qwen4exp/kernels/qsa_prompt_lora_parity.cpp)
+  target_include_directories(qsa_prompt_lora_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qsa_prompt_lora_parity PRIVATE model_qwen4exp_kernels CUDA::cudart ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qsa_prompt_lora_parity COMMAND qsa_prompt_lora_parity)
+
+  add_executable(loop_adaptive_parity tests/models/qwen4exp/kernels/loop_adaptive_parity.cpp)
+  target_include_directories(loop_adaptive_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(loop_adaptive_parity PRIVATE model_qwen4exp_kernels model_qwen4exp CUDA::cudart ${_gpu_runtime_target})
+  basalt_gpu_test(NAME loop_adaptive_parity COMMAND loop_adaptive_parity)
 
 endif()
 endif()
@@ -1015,6 +1068,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
+                        src/kernels/cuda/taiji_lora.cu
                         src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu)
@@ -1752,6 +1806,13 @@ target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
 set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the LoRA apply kernel against a double-precision CPU reference: FP32/FP16 activations, rank 2 and 8, positive /
+# negative / zero scales, padded strides, the device switch and a captured graph replayed on and off (GPU, synthetic)
+add_executable(lora_apply_parity tests/models/qwen4exp/kernels/lora_apply_parity.cpp)
+target_include_directories(lora_apply_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(lora_apply_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME lora_apply_parity COMMAND lora_apply_parity)
+set_tests_properties(lora_apply_parity PROPERTIES SKIP_RETURN_CODE 77)
 # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)

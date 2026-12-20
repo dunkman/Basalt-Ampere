@@ -28,6 +28,7 @@
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/lora.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include <algorithm>
 #include <exception>
@@ -118,6 +119,24 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         }
         pending = false;
     }
+    // the looped adapter's workspace entry and cross-pass mixer, on the whole residual the previous step wrote
+    // (the anchor is R entering the core's first visit, whole: the visit before it materializes R)
+    if (cur->save_anchor &&
+        cudaMemcpyAsync(v_.R_anchor_, Rt(0), (size_t) T * HC * N * sizeof(float), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+        err = "verify loop: the anchor copy";
+        return false;
+    }
+    const LoopEntry* const le = v_.lp_ != nullptr && cur->entry ? v_.lp_->entry(*cur) : nullptr;
+    const LoopMixer* const lm = v_.lp_ != nullptr && cur->mixer >= 0 ? v_.lp_->mixer(*cur) : nullptr;
+    const bool loop_in = le != nullptr || lm != nullptr;
+    if (loop_in) {
+        std::string ke;
+        if ((le != nullptr && !loop_entry_rows(*le, v_.R_anchor_, v_.R_mprev_, Rt(0), n, HC, N, v_.loop_sc_, cs, ke)) ||
+            (lm != nullptr && !loop_mixer_rows(*lm, v_.R_mprev_, Rt(0), n, HC, N, v_.loop_sc_, cs, ke))) {
+            err = "verify loop: layer " + std::to_string((long long) l) + ": " + ke;
+            return false;
+        }
+    }
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
         for (int t = 0; t < T; ++t) {
@@ -164,7 +183,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     bool mid_ok = false;
     MidChainArgs ma;
     if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
-        n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
+        n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4) && !basalt::kernels::lora_loaded()) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
                         *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
@@ -312,7 +331,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     // the read's router items also dot the shared expert's gate input and write its q8_1 rows: its side branch is
     // its three projections (gate and up side by side), and post's combine applies the gate
     const WeightRef* w_gi = v.get("ffn_gate_inp_shexp.weight");
-    sh_read = glue_on && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
+    sh_read = glue_on && !basalt::kernels::lora_has_shexp() && w_gi != nullptr &&
+              w_gi->bytes == (uint64_t) N * 2 && ((uintptr_t) w_gi->data & 15u) == 0;
     {
         PdlScope ps(pdl);   // after the out projection's kernel
         if (dec_hc_ffn) {
@@ -379,6 +399,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);
             }
+            if (!lora(kLoopGate, v_.mixed_, N, v_.logits_, NE)) return false;
             if (route_planned) {
                 ResidentPlanArgs pa;
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
@@ -489,7 +510,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             else
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
-                                    sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
+                                    sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr, l);
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

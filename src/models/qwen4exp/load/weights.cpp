@@ -24,6 +24,22 @@ int weights(Context& context) {
     auto& hc8_names = *context.hc8_names;
     auto& pool_bytes = *context.pool_bytes;
 
+    // A LoRA adapter is one process-wide set of factors applied by every path: a split or a peer card would run
+    // layers whose factors it does not hold, and the on-disk conversation cache would survive a restart with a
+    // different adapter.  Refuse both before anything is allocated or captured.
+    if (!o.lora_files.empty()) {
+        if (multi_gpu || o.gpus.mode != basalt::program::GpuMode::One || o.peer_device >= 1 ||
+            !o.peer_devices.empty()) {
+            basalt::log::error("basalt generate", "LoRA runs on one GPU: no layer split or peer expert tier");
+            return 2;
+        }
+        if (o.conversation_cache_disk_mib > 0) {
+            basalt::log::error("basalt generate", "LoRA cannot use the on-disk conversation cache: its saved KV "
+                                 "would outlive the adapter");
+            return 2;
+        }
+    }
+
     // ---- the model's bytes from the model file's tables: the dense weights, the 8-bit copies, the draft layer, the head
     // and every expert (what the RAM and VRAM checks below weigh; the start's total is what its pass places).
     uint64_t model_bytes = 0, expert_total_bytes = 0, cuda0_fixed_bytes = 0;   // the latter: all but the cache fill
@@ -173,6 +189,11 @@ int weights(Context& context) {
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
 
+    if (context.lora) {
+        context.reads->after_reads([&wt, &native_dense, plan = context.lora](std::string& error) {
+            return plan->apply_device(wt, native_dense.src_types(), 0, 0, -1, error);
+        });
+    }
     // the projections' int8 form (meta.dense_i8): per tensor int8 codes [out][in] and FP32 row scales [out], CUDA0's
     // layers' read into one block of VRAM
     if (!dense_i8.empty()) {
@@ -237,6 +258,36 @@ int weights(Context& context) {
             return 2;
         }
     }
+    // likewise the adapter: uploaded before any graph is captured, switched per request through its device flag
+    if (!o.lora_files.empty()) {
+        const basalt::core::WeightRef* wo = wt.find("output.weight");
+        const int64_t n_vocab = wo != nullptr ? wo->ne1 : 0;
+        std::string lora_summary, le;
+        if (!cli::load_lora(o, g, lora_summary, le, n_vocab)) {
+            basalt::log::error("basalt generate", "lora: %s", le.c_str());
+            return 2;
+        }
+    }
+    // the looped adapter, also before session_init: the sessions carry its extra passes' state slots.  This frame lives
+    // as long as the engine (the phases after it run inside it), so its tables stay until the model goes.
+    basalt::model::loop::Adapter loop_adapter;
+    if (context.loop_ck != nullptr) {
+        std::string summary, le;
+        // on the card whose stage runs the core: a layer split's later stage reads its tables from its own memory
+        const int loop_dev = multi_gpu ? basalt::core::loop_device(context.loop_ck->cfg, *context.split_at, *context.split_devs,
+                                                                   g.n_layers)
+                                       : -1;
+        {
+            const basalt::core::OnDevice on(loop_dev);
+            if (!basalt::core::loop_adapter_upload(*context.loop_ck, loop_adapter, summary, le)) {
+                basalt::log::error("basalt generate", "%s", le.c_str());
+                return 2;
+            }
+        }
+        *context.loop_ck = {};   // the host tables are on the card now
+        if (loop_dev >= 0) summary += ", on CUDA" + std::to_string(loop_dev) + " (the stage that runs the core)";
+        basalt::log::info("basalt generate", "loop adapter %s", summary.c_str());
+    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -272,6 +323,7 @@ int weights(Context& context) {
     context.mrope_host = &mrope_host;
     context.cvec_summary = &cvec_summary;
     context.ss = &ss;
+    context.loop = loop_adapter.on() ? &loop_adapter : nullptr;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;
     context.main_cs = &main_cs;

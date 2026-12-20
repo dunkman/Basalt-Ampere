@@ -361,7 +361,7 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     last = {g[0]: i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
-        if last[g[0]] != i or (g[0] == "--conversation-cache-dir" and not debug):
+        if (last[g[0]] != i and g[0] != "--lora") or (g[0] == "--conversation-cache-dir" and not debug):
             continue
         items.append(engine_item(g))
     if grammar is not None:

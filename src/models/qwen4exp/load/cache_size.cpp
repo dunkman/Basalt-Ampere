@@ -7,6 +7,8 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "window_rows.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
@@ -14,6 +16,28 @@
 #include <thread>
 
 namespace basalt::models::qwen4exp::generate {
+
+int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
+                        bool one_card) {
+    const int64_t T = basalt::models::qwen4exp::window_rows(o);   // the verifier's rows, a batch window's with slots
+    const int64_t nG = basalt::core::loop_extra_gdn(g, c, 0, g.n_layers);
+    const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
+    int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim + 4 * g.hc_dim() + g.hc +
+                     (1 + basalt::core::kLoopTargets) * rank) * (int64_t) sizeof(float);
+    // The adaptive gear's kept pass outputs, their syndromes and, with the 1x cache, the second state image.
+    if (c.adaptive) b += T * (2 * g.hc_dim() + 2) * (int64_t) sizeof(float);
+    if (c.cache_1x) {
+        const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+        int64_t core_gdn = 0;
+        for (int64_t l = c.core_lb; l < c.core_le; ++l) core_gdn += ((l % I) == (I - 1)) ? 0 : 1;
+        b += 2 * core_gdn * ((int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
+                             (int64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1)) * (int64_t) sizeof(float);
+    }
+    if (o.prompt_cache > 0 && one_card)
+        b += nG * ((g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size) + g.ssm_conv_channels * (g.ssm_d_conv - 1)) *
+             (int64_t) sizeof(float);
+    return b;
+}
 
 int cache_size(Context& context) {
     auto& o = *context.o;
@@ -158,6 +182,14 @@ int cache_size(Context& context) {
             if (*context.mtp_on) late_b += (int64_t) serve::kDraftGraphBytes;   // MtpDrafter::prewarm
         }
         const int64_t reserve_b = (int64_t) o.vram_reserve_mib << 20;
+        // The looped adapter's extra passes add device rows the cache sizing did not see
+        int64_t loop_b = 0;
+        if (basalt::core::loop_runs(context.loop, 0, g.n_layers)) {
+            if (prefill_mib > 0)
+                loop_b += 2 * o.prefill_chunk * g.hc_dim() * (int64_t) sizeof(float);
+            if (o.serve)
+                loop_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu);
+        }
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) {
             int d0 = 0;
@@ -173,7 +205,7 @@ int cache_size(Context& context) {
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         {
             const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
-            const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
+            const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b + loop_b;
             const bool peers = o.peer_device >= 1 || !o.peer_devices.empty();
             const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, peers,
                                               (int64_t) free_b - fixed, (int64_t) expert_total_bytes, window_b);
@@ -200,7 +232,7 @@ int cache_size(Context& context) {
             if (rows < want)
                 basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
         }
-        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b;
+        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + first_b + loop_b;
         // page-locked host memory takes device memory per GiB mapped: a 1 GiB probe gives the rate, applied to what a
         // server locks after this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         if (o.serve) {
@@ -254,7 +286,7 @@ int cache_size(Context& context) {
         }
         o.first_request_bytes = first_b;
         late_b += first_b;
-        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
+        const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b + loop_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
@@ -503,3 +535,5 @@ int cache_size(Context& context) {
 }
 
 }
+
+

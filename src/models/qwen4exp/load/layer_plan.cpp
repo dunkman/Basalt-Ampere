@@ -56,6 +56,10 @@ int layer_plan(Context& context) {
         // LayerSplit (model::SplitHooks), which gives split_at and the stages' devices
         const size_t ns = o.gpus.cards.size();
         LayerSplit& split = *context.split;
+        // a later card may run the looped adapter's core: its verifier's loop scratch is made after its cache is sized
+        const int64_t loop_late_mib = context.loop_ck != nullptr && context.loop_ck->cfg.on() && o.serve
+            ? (loop_late_bytes(o, g, context.loop_ck->cfg, context.loop_ck->max_rank(), false) + (1 << 20) - 1) >> 20
+            : 0;
         LayerSplit::Open in;
         in.pack = &pack_files;
         in.native_shards = &o.native_shards;
@@ -126,3 +130,4 @@ int layer_plan(Context& context) {
 }
 
 }
+

@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
@@ -56,6 +57,7 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
     basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
     ga.n_layers = 0;
     for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
+    ga.n_layers += (int) loop_extra_gdn(g, lp_, lb_, le_);   // the looped adapter's slots follow the base rows
     if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
     return ga;
 }
@@ -66,7 +68,10 @@ bool Verifier::finisher_on() const {
 }
 
 bool Verifier::lazy_on() const {
-    return finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
+    // main's tail_on() replaces the old `dm_ != nullptr` check; `!loop_` is the looped adapter's
+    // own guard: a looping run commits its layers pass by pass, so the finisher form that claims
+    // every layer of a window in one launch does not apply to it.
+    return finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr && !loop_;
 }
 
 bool Verifier::settle_commit(std::string& err) {
