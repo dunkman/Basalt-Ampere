@@ -429,10 +429,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
                               (long long) sam, main_link_gbps);
     }
-    if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
+    if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok()) {
+        // cpu_avx512_ok() asks for VNNI and VBMI as well, so a Skylake-SP class CPU lands here with a fully
+        // working base rung: say which path actually runs instead of reporting "no AVX-512".
+        if (basalt::kernels::cpu::cpu_avx512_base_ok())
+            basalt::log::warn("basalt generate", "this CPU has no AVX-512 VNNI/VBMI: the expert kernels run on the "
+                             "AVX-512 base rung (multi-token for the i-rows of the experts)");
+        else
+            basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
                              "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+                         !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+    }
 
     context.o = &o;
     context.ppl_base = &ppl_base;
