@@ -27,23 +27,25 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap) {
     // the experts' buffers, from the arena's base: the MLP's input (mix, its controller, nrm) is read before any is written
     Carve x = c;
     x.at = arena;
-    b.xq = x.take<uint8_t>(mmq::q8_bytes((int64_t) P, (int64_t) E));
+    // The NVFP4 experts share xq with Q8_1. The FP16 path reads H in place, so only token rows occupy xq.
+#if BASALT_CUDA_CC >= 100
+    const size_t a4h = fp4::a4_bytes((int64_t) P, 2 * g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
+    const size_t xq_bytes = std::max(mmq::q8_bytes((int64_t) P, (int64_t) E), a4h + 256 + a4x);
+#else
+    const size_t xq_bytes = std::max(mmq::q8_bytes((int64_t) P, (int64_t) E), fp4::token_bytes(R, E));
+#endif
+    b.xq = x.take<uint8_t>(xq_bytes);
     b.gu = x.take<float>(P * 2 * (size_t) g.n_ff_exp);
     b.h = x.take<float>(P * (size_t) g.n_ff_exp);
     b.moe = b.h;
-    // the NVFP4 experts' FP4 planes take xq's place (an NVFP4 layer has no q8_1 rows)
 #if BASALT_CUDA_CC >= 100
-    const size_t a4h = fp4::a4_bytes((int64_t) P, 2 * g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
-    if (a4h + 256 + a4x > mmq::q8_bytes((int64_t) P, (int64_t) E)) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
     b.a4h = b.xq;
     b.a4x = b.xq ? (uint8_t*) b.xq + ((a4h + 255) & ~(size_t) 255) : nullptr;
 #else
-    // FP16 MMA reads H in place; only the input rows occupy xq.
-    if (fp4::token_bytes(R, E) > mmq::q8_bytes(P, E)) throw std::logic_error("inkling2 prompt: the FP16 rows outgrow xq");
     b.a4x = b.xq;
 #endif
     // the experts' input rows are rounded from nrm while it is read, so they end before it
-    if (c.base && (uint8_t*) b.xq + mmq::q8_bytes((int64_t) P, (int64_t) E) > (uint8_t*) b.nrm)
+    if (c.base && (uint8_t*) b.xq + xq_bytes > (uint8_t*) b.nrm)
         throw std::logic_error("inkling2 prompt: the experts' input rows overlap the MLP's normed rows");
     c.at = std::max(end_a, x.at);
     b.xqd = c.take<uint8_t>(std::max(mmq::q8_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut)), q8::act_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut))));
@@ -345,8 +347,17 @@ bool Prompt::narrow(bool drained) noexcept {
     chunk_ = kPromptChunk;
     recarve_ = true;
     if (c == WideClose::RestoreFailed) {
-        quiet_error("the copies a long prompt read lent did not all come back");
-        return false;
+        if (m_.wedged()) {
+            quiet_error("the copies a long prompt read lent did not all come back");
+            return false;
+        }
+        // Un-promoted copies stay in RAM and the elastic spill re-plans them; keep reading at the narrow chunk size.
+        try {
+            basalt::log::warn("basalt inkling2",
+                              "the copies a long prompt read lent did not all come back; continuing narrow");
+        } catch (...) {
+        }
+        return true;
     }
     return true;
 }

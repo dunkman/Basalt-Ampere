@@ -7,6 +7,7 @@
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -57,6 +58,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         break;
     }
     case Flag::vram_elastic: o.vram_elastic = true; break;
+    case Flag::release_vram_commit: o.release_vram_commit = true; break;
     case Flag::vram_segment_mib: o.vram_segment_mib = value.number; break;
     case Flag::prefill_until: o.prefill_until = value.number; break;
     case Flag::dump_final_r: o.dump_final_r = text; break;
@@ -80,6 +82,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::short_read: o.short_read = value.number; break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
+    case Flag::draft_vocab: o.draft_vocab = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
     case Flag::control_vector_scaled: {
@@ -118,8 +121,10 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
         break;
     }
+    case Flag::ablate: o.ablate_file = text; break;
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
+    case Flag::no_prompt_split: o.no_prompt_split = true; break;
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
     case Flag::expert_profile_save: o.expert_profile_save = text; break;
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
@@ -155,7 +160,27 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     return true;
 }
 
+const model::KvFormats& kv_formats() {
+    static const model::KvFormats formats = {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v4"}, {"k8v5", true}};
+    return formats;
+}
+
 std::optional<int> finish_flags(Options& o) {
+    if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
+    if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+    if (!o.ablate_file.empty()) {
+        uint64_t bytes = 0;
+        if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {
+            basalt::log::error("basalt generate", "--ablate %s: cannot read the bank file", o.ablate_file.c_str());
+            return 2;
+        }
+        // the bank rides the control vector's tables (kernels/cvec.hpp), and a second load replaces the first:
+        // one set of direction tables serves the residual stream, so the two never load together
+        if (!o.cvec_files.empty()) {
+            basalt::log::error("basalt generate", "--ablate and --control-vector cannot be given together: the bank and the vector share one set of direction tables; pick one");
+            return 2;
+        }
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

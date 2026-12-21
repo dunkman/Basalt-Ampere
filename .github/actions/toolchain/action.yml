@@ -8,6 +8,10 @@ inputs:
   cache-key:
     description: The job's ccache cache key (the runner's architecture is appended).
     required: true
+  save:
+    description: Whether the job saves its ccache cache ('false' restores the shared cache for the key and saves nothing).
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -151,4 +155,5 @@ runs:
         evict-old-files: 3d
         # only main, the nightly run and releases save: a pull request restores main's cache and saves none, so pull
         # requests can't fill the repository's cache quota and evict the caches every build restores from
-        save: ${{ github.event_name != 'pull_request' }}
+        # the single-model jobs pass save: false: they restore the full build's cache and save none of their own
+        save: ${{ github.event_name != 'pull_request' && inputs.save == 'true' }}

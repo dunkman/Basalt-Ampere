@@ -434,6 +434,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     // the next layer's weights into L2 while the combine waits for the pool (only when the layer has entries off CUDA0)
     if (stop == nullptr || pf.n[0] == 0 || (int) blockIdx.x >= kLazyPfBlocks) return;
     if (threadIdx.y == 0) {
@@ -473,9 +474,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
-#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;
@@ -487,6 +486,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (!tier_wait(ld_acquire(stop))) break;
     }
     if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
+#endif
 }
 
 // The commit over a segmented window, from gridDim.x persistent blocks: the items (state columns and conv histories,

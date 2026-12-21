@@ -21,7 +21,17 @@ std::string profile_key(const basalt::core::Json& meta) {
     const basalt::core::Json* nl = kv->get(arch->s + ".block_count");
     const basalt::core::Json* ne = kv->get(arch->s + ".expert_count");
     if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
+    uint64_t n_layers = nl->u64();
+    const basalt::core::Json* nn = kv->get(arch->s + ".nextn_predict_layers");
+    if (nn != nullptr && nn->type == T::Int && !nn->neg) {
+        const uint64_t nextn = nn->u64();
+        const basalt::core::Json* iv = kv->get(arch->s + ".full_attention_interval");
+        uint64_t interval = arch->s == "qwen4exp" ? 4 : 0;
+        if (iv != nullptr && iv->type == T::Int && !iv->neg) interval = iv->u64();
+        if (nextn > 0 && n_layers > nextn && (interval == 0 || (n_layers - nextn) % interval == 0))
+            n_layers -= nextn;
+    }
+    return arch->s + "-" + std::to_string(n_layers) + "x" + std::to_string(ne->u64());
 }
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
@@ -80,11 +90,6 @@ std::optional<int> prepare_input_options(Options& o) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
     }
-    if (o.kv.empty()) o.kv = "fp16";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "nvfp4" && o.kv != "k8v4" && o.kv != "k8v5") {
-        basalt::log::error("basalt generate", "--kv must be fp16, int8, nvfp4, k8v4 or k8v5");
-        return 2;
-    }
     return std::nullopt;
 }
 
@@ -131,12 +136,22 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
     return std::nullopt;
 }
 
+const char* kv_streaming_error(const std::string&, int64_t resident) {
+    if (resident < 0) return "--kv-resident must be >= 0";
+    return nullptr;
+}
+
 std::optional<int> validate_kv_streaming(const Options& o) {
-    if (o.kv_resident < 0) {
-        basalt::log::error("basalt generate", "--kv-resident must be >= 0");
+    if (const char* reason = kv_streaming_error(o.kv, o.kv_resident)) {
+        basalt::log::error("basalt generate", "%s", reason);
         return 2;
     }
     return std::nullopt;
+}
+
+std::optional<int> lookup_window(const CommonOptions& o) {
+    if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
+    return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
 }
 
 bool normalize_speculation_options(Options& o) {
@@ -152,9 +167,9 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
+    if (const auto width = lookup_window(o)) {
         o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
+        o.spec = *width;
     }
     return no_spec;
 }

@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../cli/refusal.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -44,16 +45,18 @@ int weights(Context& context) {
     // CUDA0's int8 projections: those of its layers (a layer split: those before the first stage's) and any outside a layer
     const DenseI8& dense_i8 = *context.dense_i8;
     const int64_t i8_hi = multi_gpu ? (*context.split_at)[0] : g.n_layers;
-    uint64_t dense_bytes = 0, mtp_bytes = 0, head_bytes = 0;
+    uint64_t dense_bytes = 0, mtp_bytes = 0;
+    basalt::core::NativeHead::Form head_form;
     std::set<std::string> index_names;
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
     const bool planned =
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
-        basalt::core::NativeHead::plan_bytes(o.native_shards, *context.model_file, head_bytes, err) &&
+        basalt::core::NativeHead::plan_form(o.native_shards, *context.model_file, head_form, err) &&
         (o.mtp.empty() || o.spec < 2 ||
          basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs),
                                               basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
                                               mtp_bytes, err));
+    const uint64_t head_bytes = head_form.bytes();
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;
@@ -61,8 +64,20 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
+        uint64_t df_sec = srcs.dflash2.bytes;
+        if (const basalt::core::Json* dfm = context.model_file->meta().get("dflash2")) {
+            if (const basalt::core::Json* ts = dfm->get("tensors")) {
+                const basalt::core::Json* cb = ts->get("candidate_selector.predecessor_codebook");
+                if (cb == nullptr) cb = ts->get("selector.pred");
+                const basalt::core::Json* b = cb ? cb->get("bytes") : nullptr;
+                if (b != nullptr && b->type == basalt::core::Json::Type::Int && !b->neg &&
+                    b->u64() > 0 && b->u64() % 256 == 0 && b->u64() < df_sec / 2) {
+                    df_sec -= 2 * b->u64();
+                }
+            }
+        }
         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
-                                                            basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
+                                                            basalt::models::qwen4exp::window_rows(o), df_sec,
                                                             head_bytes);
     }
     // the DMTP drafter's bytes: the full-attention rings hold the context ceiling, capped at 262144 cells (v1)
@@ -219,6 +234,17 @@ int weights(Context& context) {
             return 2;
         }
     }
+    // the refusal-direction bank: loaded once here, before any session is carved or graph captured.  The bank rides
+    // the control vector's tables (project mode, unit directions, scale 1), so every site the vector applies -
+    // the row flows of decode, prefill and the verify recorder - applies the bank too.
+    std::string ablate_summary = "0";
+    if (!o.ablate_file.empty()) {
+        std::string ae;
+        if (!cli::load_refusal(o.ablate_file, g, ablate_summary, ae)) {
+            basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
+            return 2;
+        }
+    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -253,6 +279,7 @@ int weights(Context& context) {
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
     context.cvec_summary = &cvec_summary;
+    context.ablate_summary = &ablate_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;

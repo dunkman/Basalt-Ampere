@@ -30,11 +30,25 @@ int SessionRuntime::init_before_input() {
         const auto t0 = Clock::now();
         std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
         if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+        // the bank steers every row the state holds: its whole contents join the identity, so a conversation
+        // saved under another bank, or under none, is never restored; the whole file is hashed, since the sampled
+        // helper leaves bytes between its windows unhashed in a large enough bank. A bank that
+        // does not read in full has no identity, and a cache opened under a partial one could hand back state
+        // another bank steered, so the disk tier stays off.
+        bool bank_hashed = true;
+        if (!o.ablate_file.empty()) {
+            const std::optional<uint64_t> bank = basalt::core::conversation_store_hash_file_full(o.ablate_file, 2);
+            bank_hashed = bank.has_value();
+            if (bank_hashed) text += " ablate " + std::to_string(*bank);
+        }
         const uint64_t identity = basalt::core::conversation_store_hash_file(
             o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
         std::string de;
         disk.set_row_cells(session().disk_row_cells());
-        if (o.prompt_cache <= 0) {
+        if (!bank_hashed) {
+            basalt::log::warn("basalt serve", "conversation cache on disk off: the direction bank %s did not read in full",
+                              o.ablate_file.c_str());
+        } else if (o.prompt_cache <= 0) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: --prompt-cache 0");
         } else if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
             basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
@@ -108,13 +122,14 @@ int SessionRuntime::init_after_input() {
         }
     note_free_vram();
     start_guard();
-    // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
-    if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
+    // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
+    if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);
+    basalt::core::progress_at("idle");
     return 0;
 }
 
@@ -126,9 +141,11 @@ void SessionRuntime::print_info() {
                                                 std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                 (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                           : std::string();
-    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s engine=" BASALT_VERSION "\n",
+    const std::string resident = o.resident_budget_given
+        ? " resident_budget_requested_bytes=" + std::to_string(o.resident_budget) : std::string();
+    std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=%d lookup=%d%s%s engine=" BASALT_VERSION "\n",
                 (long long) n_vocab, (long long) o.max_context, o.spec, o.mtp_max_t, lookup_on() ? o.suffix_draft : 0,
-                slots.c_str());
+                slots.c_str(), resident.c_str());
 }
 
 bool SessionRuntime::prompt_window_ready() {
@@ -179,6 +196,7 @@ void SessionRuntime::sleep_command(bool down, std::string& e, std::string& reply
 
 int run_session(CommonOptions& o, basalt::core::ModelFile& file, const basalt::model::ModelAdapter& adapter,
                 basalt::model::Started& started) {
+    basalt::core::progress_at("starting the session");
     std::string err;
     SessionRuntime runtime(o, file, err, started);
     const basalt::core::GpuLeftRunningExit left_running;

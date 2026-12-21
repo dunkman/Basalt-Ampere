@@ -295,8 +295,8 @@ int main(int argc, char** argv) {
     int dm_touched = 0;
     uint32_t sentinel;
     std::memset(&sentinel, 0x7F, 4);
-    // Ada sm_89's m16n8k32.e4m3 accumulates internally at ~13-bit mantissa (vs Blackwell's full 23-bit FP32).
-    const double ulp_adds = BASALT_CUDA_CC >= 100
+    // Only native m16n8k32.e4m3 uses the reduced-precision accumulator.
+    const double ulp_adds = BASALT_CUDA_CC != 89
         ? (32.0 + F / 32.0) * std::ldexp(1.0, -23)
         : 2e-3;
     for (int j = 0; j < n; ++j) {

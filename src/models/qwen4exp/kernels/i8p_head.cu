@@ -471,10 +471,17 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
 
 void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key, int ncols,
                    float* y, void* stream) {
-    need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && ncols >= 1 && ncols <= kCols && planes && ids && y,
+    need(i8p_supported(n_in) && n_out > 0 && n_rows > 0 && ncols >= 1 && planes && ids && y,
          "i8p_head_rows", n_in, n_out, ncols);
-    launch_cols((const uint8_t*) planes, row_scales(planes, n_out), act_of(x_key, n_in, ncols), y, n_rows, n_rows, ids,
-                ncols, nullptr, nullptr, (cudaStream_t) stream);
+    const Act x = act_of(x_key, n_in, ncols);
+    const uint8_t* w = (const uint8_t*) planes;
+    const float* sw = row_scales(planes, n_out);
+    for (int off = 0; off < ncols; off += kCols) {
+        const int nc = std::min(kCols, ncols - off);
+        const Act slice{x.codes + (size_t) off * (size_t) n_in, x.scales + off};
+        launch_cols(w, sw, slice, y + (size_t) off * (size_t) n_rows, n_rows, n_rows, ids, nc, nullptr, nullptr,
+                    (cudaStream_t) stream);
+    }
     check("i8p_head_rows");
 }
 

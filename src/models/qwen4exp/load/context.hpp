@@ -36,7 +36,6 @@ struct Context {
     bool* multi_gpu = nullptr;
     bool* pipe_batch_want = nullptr;
     const int* kPairMib0 = nullptr;
-    const int* kPairMibLater = nullptr;
     const bool* no_spec = nullptr;
     basalt::kernels::RopeScaling* rope_cfg = nullptr;
     std::string* err = nullptr;
@@ -62,6 +61,7 @@ struct Context {
     int32_t ** d_mrope = nullptr;
     std::vector<int32_t>* mrope_host = nullptr;
     std::string* cvec_summary = nullptr;
+    std::string* ablate_summary = nullptr;
     basalt::core::SessionState* ss = nullptr;
     void ** sbuf = nullptr;
     cudaStream_t* main_stream = nullptr;

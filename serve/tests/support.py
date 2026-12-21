@@ -31,3 +31,4 @@ def merged(events):
             else:
                 out.append(("args", e.text))
     return out
+

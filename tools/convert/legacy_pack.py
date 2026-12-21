@@ -171,7 +171,7 @@ def add_legacy_pack(a, die) -> None:
     pack = pathlib.Path(a.into)
     if not pack.is_file():
         die(f"missing input: {pack}")
-    m = ModelFile(str(pack))
+    m = ModelFile(str(pack), one_file=True)
     meta = json.loads(m.read("meta"))
     arch = (meta.get("gguf_kv") or {}).get("general.architecture")
     if arch != "qwen4exp":

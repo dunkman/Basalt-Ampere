@@ -397,6 +397,8 @@ bool Gemm::prepare_handle(std::string& err) {
     cudaDeviceSynchronize();
     note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
     cudaFree(tmp);
+    // the warm-up is best-effort, as its malloc path is: an error it left set would fail the first read's next drain
+    (void) cudaGetLastError();
     return true;
 }
 
@@ -802,6 +804,22 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
             f16(X + t0 * K, scratch_, nat_, m, n, K, n);
             narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
         }
+    }
+}
+
+void Gemm::bf16_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    // the matrix stays resident: the tokens go through the bound FP32 buffer a batch at a time
+    if (K <= 0 || nat_ == nullptr || nat_elems_ < N) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for a BF16 product of %lld x %lld", (long long) N, (long long) K);
+        std::exit(1);
+    }
+    const int64_t tb = nat_elems_ / N;
+    for (int64_t t0 = 0; t0 < T; t0 += tb) {
+        const int64_t m = std::min<int64_t>(tb, T - t0);
+        product(CUDA_R_16BF, X + t0 * K, W, nat_, m, N, K, N, 0.0f, "cublasGemmEx bf16");
+        narrow_bf16_kernel<<<blocks_of(m * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, m, N, ldy);
     }
 }
 

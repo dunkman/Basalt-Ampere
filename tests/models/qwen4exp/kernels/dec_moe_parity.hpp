@@ -127,9 +127,7 @@ inline std::vector<uint8_t> mxfp8_blobs(const K::NativeExpertLayout& L, int nx, 
     return b;
 }
 
-// NX synthetic blobs of the K-quant, Q5_0 / Q8_0 and i-quant formats (Q4_K / Q5_K / Q8_0 / IQ gate/up, Q5_1 / Q5_0 / Q8_0
-// down): random bytes, then finite small fp16 block scales (the first two halves of a Q4_K / Q5_K / Q5_1 block, the
-// first half of the others; IQ3_S / IQ4_XS keep d in the block's first two bytes)
+// Synthetic K-quant and i-quant weights start with random bytes. Set finite, small fp16 scales in each block.
 inline void kq_fix_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng) {
     if (type == 29) {   // IQ1_M: no block d header; packed upper scale nibbles sit at offsets 48..55 (56 B/block)
         for (size_t o = 0; o + 56 <= bytes; o += 56)
@@ -137,8 +135,8 @@ inline void kq_fix_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng)
         return;
     }
     const size_t bs = ggml_type_size((ggml_type) type);
-    if (!bs || bytes % bs != 0) {
-        std::fprintf(stderr, "invalid expert block span: type %d, %zu bytes\n", type, bytes);
+    if (bs == 0 || bytes % bs != 0) {
+        std::fprintf(stderr, "invalid synthetic expert block layout for type %d (%zu bytes)\n", type, bytes);
         std::exit(1);
     }
     std::uniform_int_distribution<int> ex(2, 5), man(0, 1023);

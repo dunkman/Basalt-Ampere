@@ -54,17 +54,6 @@ void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t*
     check("ident_hits");
 }
 
-void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
-    cudaStream_t s = (cudaStream_t) stream;
-    if (row_bytes % 16 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint4*) src, row_bytes / 16, ids, n, (uint4*) dst);
-    else if (row_bytes % 4 == 0)
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>((const uint32_t*) src, row_bytes / 4, ids, n, (uint32_t*) dst);
-    else
-        gather_rows_kernel<<<48 * 8, 256, 0, s>>>(src, row_bytes, ids, n, dst);
-    check("gather_rows");
-}
-
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
     if (n <= 0) return;
     map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
@@ -101,8 +90,11 @@ void mtp_take_row(float* R, int64_t R_stride, float* inj, int64_t inj_stride, fl
 
 namespace {
 // Whether the chain goes on past draft j (probability p, the earlier ones in hist): the same arithmetic, in the same
-// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on).
+// order, as the host's (draft_keep with the threshold at th_bits[0], or the DraftRule that follows it when on), and
+// not past the draft cap after the rule (0: none).
 __device__ bool mtp_chain_keep(const float* hist, float p, int j, const int32_t* th_bits) {
+    const int cap = th_bits[1 + basalt::core::kDraftRuleWords];
+    if (cap > 0 && j + 1 >= cap) return false;
     const basalt::core::DraftRule* r = (const basalt::core::DraftRule*) (th_bits + 1);
     if (r->on > 0.5f) {
         if (j >= basalt::core::kDraftRuleMax) return false;
@@ -411,13 +403,85 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
         dst[i] = zero ? make_float4(0.f, 0.f, 0.f, 0.f) : const_cast<const float4*>(src)[i];
 }
+// Single-warp fast path for n <= 32 (e.g., T=1..4 with k=8 on 100%-resident packs): zero __syncthreads(), zero shared
+// memory, bitwise identical plan to resident_plan_kernel.
+__global__ void __launch_bounds__(32) resident_plan_warp_kernel(const int32_t* __restrict__ ids, int n, int k,
+                                                                const int32_t* __restrict__ res, int n_expert,
+                                                                const uint8_t* cache_base,
+                                                                const unsigned long long* slot_off, long long blob,
+                                                                int32_t* __restrict__ pl, long long capx,
+                                                                uint32_t* skip, uint32_t ring,
+                                                                volatile uint32_t* plan_err, uint32_t* tally) {
+    const int lane = (int) threadIdx.x;
+    const int32_t eid = lane < n ? ids[lane] : -1;
+    const int32_t slot = (lane < n && eid >= 0 && eid < n_expert) ? res[eid] : -1;
+    if (lane < n && eid >= 0 && eid < n_expert && slot >= 0 && tally != nullptr) atomicAdd(&tally[eid], 1u);
+    if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {
+        if (lane == 0 && skip != nullptr) *skip = 0;
+        if (lane == 0 && skip == nullptr) {
+            pl[0] = 0; pl[1] = 0; pl[2] = 0;
+            if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
+        }
+        return;
+    }
+    unsigned same = __ballot_sync(0xffffffffu, lane < n);
+#pragma unroll
+    for (int bit = 0; bit < 10; ++bit) {
+        const unsigned set = __ballot_sync(0xffffffffu, (eid >> bit) & 1);
+        same &= ((eid >> bit) & 1) ? set : ~set;
+    }
+    const int first = lane < n ? __ffs(same) - 1 : 32;
+    const bool is_first = lane < n && first == lane;
+    const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
+    int ent = 0;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const int fi = __shfl_sync(0xffffffffu, first, i);
+        ent += (i < n && fi < first) ? 1 : 0;
+    }
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (is_first) {
+        const int grp = __popc(firsts & ((1u << lane) - 1u));
+        ptr[grp] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        start[grp] = ent;
+    }
+    if (lane < n) {
+        const int at = ent + __popc(same & ((1u << lane) - 1u));
+        dst[at] = lane;
+        tok[at] = lane / k;
+    }
+    if (lane == 0) {
+        const int groups = __popc(firsts);
+        start[groups] = n;
+        start2[0] = n;
+        counts[0] = groups;
+        counts[1] = n;
+        counts[2] = 0;
+        if (skip != nullptr) {
+            __threadfence();
+            *skip = ring;
+        }
+    }
+}
 }  // namespace
 
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err, uint32_t* tally) {
-    resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                              blob, plan, capx, skip, ring, plan_err, tally);
+    if (n_entries <= 32 && n_expert <= 1024) {
+        resident_plan_warp_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert,
+                                                                       cache_base, slot_off, blob, plan, capx, skip,
+                                                                       ring, plan_err, tally);
+    } else {
+        resident_plan_kernel<<<1, kResidentPlanMax, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
+                                                                                blob, plan, capx, skip, ring, plan_err, tally);
+    }
     check("resident_plan");
 }
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
@@ -494,6 +558,44 @@ namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
 } }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
+}
+
+namespace {
+__global__ void hc_mean_f32_strided_kernel(const float* __restrict__ R, float* __restrict__ dst,
+                                           int64_t dst_ld, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const float* base = R + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += base[(int64_t) h * n_embd];
+    dst[t * dst_ld + c] = s * (1.0f / (float) hc);
+}
+__global__ void hc_mean_bf16_to_f32_strided_kernel(const uint16_t* __restrict__ Rb, float* __restrict__ dst,
+                                                   int64_t dst_ld, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const uint16_t* base = Rb + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += __uint_as_float(((uint32_t) base[(int64_t) h * n_embd]) << 16);
+    dst[t * dst_ld + c] = s * (1.0f / (float) hc);
+}
+}  // namespace
+
+void hc_mean_f32_strided(const float* R, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_f32_strided_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                 (cudaStream_t) stream>>>(R, dst, dst_ld, n_embd, hc);
+    check("hc_mean_f32_strided");
+}
+
+void hc_mean_bf16_to_f32_strided(const uint16_t* Rb, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok,
+                                 void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_bf16_to_f32_strided_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                         (cudaStream_t) stream>>>(Rb, dst, dst_ld, n_embd, hc);
+    check("hc_mean_bf16_to_f32_strided");
 }
 
 }  // namespace basalt::kernels

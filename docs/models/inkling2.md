@@ -23,6 +23,11 @@ block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkl
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
 
+The released pack supplies a sampling temperature of `1.0`. Without an override, `top_p=1.0` and `top_k=0` leave both tail
+filters off. If a sampled reply loses coherence after adding a repetition penalty, repeat the same request and seed with
+`repetition_penalty=1.0`. To keep the penalty, try either `top_p=0.95` or `top_k=40`.
+See [sampling defaults](../configuration/sampling.md#the-model-files-defaults).
+
 ## Architecture
 
 The `inkling2` architecture (code in `src/models/inkling2`): 24 physical layers, 2,304 wide, no rotary positions anywhere in
@@ -40,6 +45,11 @@ the text model.
 - **Vision:** a 23-layer ViT reads a picture at its own size, padded to multiples of 40 pixels; one token per 40 x 40 cell.
 
 ## Memory
+
+The main card's spilled experts need physical RAM at load. The GPU plan checks
+available RAM when known. On Ada the loader tries to pin the CPU expert arena
+and uses pageable RAM if pinning fails. There is no file-backed fallback.
+Freeing VRAM can reduce the spill.
 
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
@@ -59,7 +69,7 @@ the text model.
   moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
   error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
-  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
+  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into host RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
   those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
   while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits
@@ -125,6 +135,20 @@ the text model.
   engine with every expert on the card gives nothing back before the driver moves it. No `--vram-elastic` (Flash-Next's
   segmented cache) is needed or accepted. At `--max-context 1048576 --kv fp8` on an RTX 5090 with images on the card holds
   28.4 GB awake and 20 MiB asleep; the wake takes about 2 s and every token after it equals the one before.
+
+## Experimental ZHA on Ada
+
+Use `--kv zha --max-running 1 --spec 0` on a single GPU. This mode is opt-in. It disables
+automatic drafting and rejects an explicit drafting window or multiple slots. Choose a context
+that fits host RAM. For example, start with
+`basalt serve PACK --kv zha --max-context 65536 --max-running 1 --spec 0`.
+
+Global attention keeps its INT8 keys and values in mapped, pinned host RAM. The GPU keeps the
+sliding windows, a recent ring, and summaries of older chunks. Host storage for eight global visits
+is 18 KiB per token (1,152 MiB at 64K, 4.5 GiB at 256K), allocated at startup for the full
+configured context. Budget separately for the experts in RAM.
+The tradeoff is PCIe traffic and [approximate attention](../precision/inkling2.md#experimental-zha).
+A VRAM saving does not guarantee faster generation.
 
 ## Two cards
 
