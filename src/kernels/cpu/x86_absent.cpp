@@ -36,8 +36,10 @@ bool iq1_256_supported(int) noexcept { return false; }
 bool iq1_256_fits(int) noexcept { return false; }
 bool iq4nl256_fits(int) noexcept { return false; }
 bool nvfp4_512_fits(int, int) noexcept { return false; }
+bool nvfp4_512_fits_base(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
 bool mxfp4_512_fits(int, int) noexcept { return false; }
+bool mxfp4_512_fits_base(int, int) noexcept { return false; }
 bool kq256_supported(int) noexcept { return false; }
 
 // ---- the kernels: never reached ----
@@ -86,6 +88,13 @@ void nvfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const 
 void nvfp4_512_down_rows(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {
     absent("nvfp4_512_down_rows");
 }
+void nvfp4_512_gu_rows_base(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int,
+                            float* const*, int, int) {
+    absent("nvfp4_512_gu_rows_base");
+}
+void nvfp4_512_down_rows_base(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {
+    absent("nvfp4_512_down_rows_base");
+}
 void nvfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, float, float, const SwiGlu&, const void* const*, int, float* const*,
                        int, int) {
     absent("nvfp4_256_gu_rows");
@@ -99,6 +108,13 @@ void mxfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const
 }
 void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("mxfp4_512_down_rows");
+}
+void mxfp4_512_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
+                            int, int) {
+    absent("mxfp4_512_gu_rows_base");
+}
+void mxfp4_512_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("mxfp4_512_down_rows_base");
 }
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {

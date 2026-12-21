@@ -15,7 +15,7 @@
 namespace cpu = basalt::kernels::cpu;
 
 namespace {
-enum class Mode { Avx2Base, Avx2Dpbusd, Avx2Vnni, Avx2Disp, Avx512 };
+enum class Mode { Avx2Base, Avx2Dpbusd, Avx2Vnni, Avx2Disp, Avx512, Avx512Base };
 
 const char* mode_name(Mode m) {
     switch (m) {
@@ -24,6 +24,7 @@ const char* mode_name(Mode m) {
         case Mode::Avx2Vnni: return "AVX2-vnni8";
         case Mode::Avx2Disp: return "AVX2";
         case Mode::Avx512: return "AVX512";
+        case Mode::Avx512Base: return "AVX512-base";
     }
     return "";
 }
@@ -37,6 +38,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::nvfp4_256_gu_rows_vnni(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::nvfp4_256_gu_rows(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::nvfp4_512_gu_rows(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx512Base: cpu::nvfp4_512_gu_rows_base(w, stride, up, n, .1f, .1f, glu, act, nt, out, r0, r1); break;
         }
     } else {
         switch (m) {
@@ -45,6 +47,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::nvfp4_256_down_rows_vnni(w, stride, n, .1f, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::nvfp4_256_down_rows(w, stride, n, .1f, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::nvfp4_512_down_rows(w, stride, n, .1f, act, nt, out, r0, r1); break;
+            case Mode::Avx512Base: cpu::nvfp4_512_down_rows_base(w, stride, n, .1f, act, nt, out, r0, r1); break;
         }
     }
 }
@@ -57,6 +60,24 @@ double card_softcap(double g, double u) { return kCapG * std::tanh(g / kCapG) / 
 
 // `limited`: the SwiGLU limit at the median |gate/up| of the reference, so about half the values are capped or clamped;
 // `softcap`: the softcapped SwiGLU, its caps near the values' spread so that tanh bends them
+// Avx512Base runs where ggml's AVX-512 dot (a VNNI build) may not: its bitwise reference is its own single-token rows,
+// and on a CPU with VNNI the VNNI build's rows too, which they must equal bit for bit.
+int base_reference(bool gate, const uint8_t* w, size_t stride, size_t up, int n, const void* const* act, int T,
+                   std::vector<std::vector<float>>& ref, int rows, const cpu::SwiGlu& glu) {
+    int bad = 0;
+    std::vector<float> vnni(rows);
+    for (int t = 0; t < T; ++t) {
+        float* o1[1] = {ref[t].data()};
+        run_mode(Mode::Avx512Base, gate, w, stride, up, n, act + t, 1, o1, 0, rows, glu);
+        if (cpu::cpu_avx512_ok()) {
+            float* v1[1] = {vnni.data()};
+            run_mode(Mode::Avx512, gate, w, stride, up, n, act + t, 1, v1, 0, rows, glu);
+            if (std::memcmp(vnni.data(), ref[t].data(), rows * sizeof(float))) ++bad;
+        }
+    }
+    return bad;
+}
+
 int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited = false, bool softcap = false) {
     constexpr int T = 8;
     const bool wide = mode == Mode::Avx512;
@@ -133,6 +154,9 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
             expected[t][r] = !gate ? da : softcap ? card_softcap(da, db) : da / (1 + std::exp(-da)) * db;
         }
     }
+    if (mode == Mode::Avx512Base)
+        bad += base_reference(gate, weights.data(), stride, up, n, act, T, ref, rows,
+                              softcap ? cpu::SwiGlu{0.f, kCapG, kCapU} : cpu::SwiGlu{lim});
     for (int nt = 1; nt <= T; ++nt) for (int offset = 0; offset + nt <= T; ++offset) {
         auto run = [&](int r0, int r1) {
             run_mode(mode, gate, weights.data(), stride, up, n, act + offset, nt, out, r0, r1,
@@ -222,6 +246,7 @@ int check_extremes(Mode mode) {
                 ref[t][r] = gate ? (a / (1.f + std::exp(-a))) * b : a;
             }
         }
+        if (mode == Mode::Avx512Base) bad += base_reference(gate, weights.data(), stride, up, n, act, T, ref, rows, {});
         for (int nt = 1; nt <= T; ++nt) {
             run_mode(mode, gate, weights.data(), stride, up, n, act, nt, out, 0, rows);
             for (int t = 0; t < nt; ++t)
@@ -266,12 +291,27 @@ int check_native_softcap(int type) {
     }
     cpu::native_gu_rows(f, blob.data(), act, T, out, 0, rows);
     const auto dot = ggml_get_type_traits_cpu((ggml_type) type)->vec_dot;
+    // On AVX-512 without VNNI the NVFP4 rows are the AVX-512 build (cpu_avx512_base_ok), whose dots are ggml's AVX-512
+    // dot, while ggml_get_type_traits_cpu is the AVX2 one there: the dots come from that build's down rows (scale 1).
+    const bool base512 = type == GGML_TYPE_NVFP4 && !cpu::cpu_avx512_ok() && cpu::cpu_avx512_base_ok();
+    std::vector<std::vector<float>> gdot(T, std::vector<float>(rows)), udot(T, std::vector<float>(rows));
+    if (base512) {
+        float *gp[T], *up[T];
+        for (int t = 0; t < T; ++t) { gp[t] = gdot[t].data(); up[t] = udot[t].data(); }
+        cpu::nvfp4_512_down_rows_base(blob.data(), f.gu_row, n, 1.f, act, T, gp, 0, rows);
+        cpu::nvfp4_512_down_rows_base(blob.data() + f.up_off, f.up_row, n, 1.f, act, T, up, 0, rows);
+    }
     int bad = 0, bent = 0;
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < rows; ++r) {
             float g = 0, u = 0;
-            dot(n, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, act[t], 0, 1);
-            dot(n, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, act[t], 0, 1);
+            if (base512) {
+                g = gdot[t][r];
+                u = udot[t][r];
+            } else {
+                dot(n, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, act[t], 0, 1);
+                dot(n, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, act[t], 0, 1);
+            }
             if (f.tail) {
                 g *= sc[0];
                 u *= sc[1];
@@ -293,6 +333,7 @@ int main() {
     if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Dpbusd);
     if (cpu::cpu_avxvnni_int8_ok()) modes.push_back(Mode::Avx2Vnni);
     if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
+    if (cpu::cpu_avx512_base_ok()) modes.push_back(Mode::Avx512Base);
     int bad = 0;
     for (Mode m : modes) {
         bad += check(64, 7, true, false, m);

@@ -48,6 +48,25 @@ bool cpu_avx512_ok() {
     return ok;
 }
 
+bool cpu_avx512_base_ok() {
+    static const bool ok = [] {
+        if (cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;   // the base kernels also use FMA and F16C
+        unsigned r[4] = {0, 0, 0, 0};
+        auto cpuid = [&](unsigned leaf, unsigned sub) { platform::cpuid(leaf, sub, r); };
+        cpuid(0, 0);
+        if (r[0] < 7) return false;
+        cpuid(1, 0);
+        if (!((r[2] >> 27) & 1u)) return false;             // OSXSAVE
+        const unsigned long long xcr0 = platform::xgetbv0();
+        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
+        cpuid(7, 0);
+        const unsigned ebx = r[1];
+        // F, DQ, BW, VL
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u);
+    }();
+    return ok;
+}
+
 bool cpu_avx2_ok() {
     static const bool ok = [] {
         if (cpu_isa_cap() < 2) return false;

@@ -429,10 +429,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
                               (long long) sam, main_link_gbps);
     }
-    if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+    if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok()) {
+        if (basalt::kernels::cpu::cpu_avx512_base_ok())
+            basalt::log::warn("basalt generate", "this CPU has AVX-512 without VNNI/VBMI: the NVFP4 and MXFP4 expert "
+                                 "rows run on AVX-512, the other formats on AVX-2");
+        else
+            basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
+                                 "(multi-token for the i-quant gate/up rows)",
+                         !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+    }
 
     context.o = &o;
     context.ppl_base = &ppl_base;

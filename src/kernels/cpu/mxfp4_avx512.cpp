@@ -16,12 +16,30 @@
 
 #include <immintrin.h>
 
+// This file builds the VNNI rows (`vpdpbusd`); mxfp4_avx512_base.cpp includes it for AVX-512 without VNNI, which sums
+// the same bytes with `vpmaddubsw` + `vpmaddwd` (dot4 below) and exports the same functions with a `_base` suffix.
+#ifndef BASALT_FP4_512_EXPORT
+#define BASALT_FP4_512_VNNI 1
+#define BASALT_FP4_512_EXPORT(name) name
+#endif
+
 #include <bit>
 #include <cmath>
 #include <cstring>
 
 namespace basalt::kernels::cpu {
 namespace {
+
+// Four-wise int32 sums of unsigned |weight| bytes (at most 12, kvalues_fp4) times signed activation bytes.  A byte
+// pair sums to at most 2 * 12 * 128 = 3072 in magnitude, inside int16, so `vpmaddubsw` never saturates and
+// `vpmaddubsw` + `vpmaddwd` gives `vpdpbusd`'s sums exactly: the same integers, so every float after them is the same.
+inline __m512i dot4(__m512i u, __m512i s) {
+#if BASALT_FP4_512_VNNI
+    return _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, s);
+#else
+    return _mm512_madd_epi16(_mm512_maddubs_epi16(u, s), _mm512_set1_epi16(1));
+#endif
+}
 
 // E8M0 half-scales as ggml's dot decodes them (GGML_CPU_E8M0_TO_FP32_HALF). Built at compile time so no static
 // constructor runs in an AVX-512 translation unit before CPUID probing.
@@ -113,7 +131,7 @@ inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* 
             const __m512 d = tk[t].d;
             for (int k = 0; k < R; ++k) {
                 const __m512i sa = _mm512_mask_sub_epi8(a, _mm512_movepi8_mask(sw[k]), zero, a);
-                const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
+                const __m512i p = dot4(aw[k], sa);
                 acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
             }
         }
@@ -167,13 +185,13 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
 
 }  // namespace
 
-bool mxfp4_512_fits(int n_embd, int n_ff) noexcept {
+bool BASALT_FP4_512_EXPORT(mxfp4_512_fits)(int n_embd, int n_ff) noexcept {
     return n_embd > 0 && n_ff > 0 && n_embd % (2 * QK_MXFP4) == 0 && n_ff % (2 * QK_MXFP4) == 0 && n_embd <= kMaxN &&
            n_ff <= kMaxN;
 }
 
-void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                       const void* const* act, int nt, float* const* ff, int r0, int r1) {
+void BASALT_FP4_512_EXPORT(mxfp4_512_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+    const SwiGlu& glu, const void* const* act, int nt, float* const* ff, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
@@ -192,8 +210,8 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
     }
 }
 
-void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                         int r0, int r1) {
+void BASALT_FP4_512_EXPORT(mxfp4_512_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+    int nt, float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;

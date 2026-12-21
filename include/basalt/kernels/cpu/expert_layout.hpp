@@ -70,6 +70,10 @@ struct ExpertLayout {
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere.
 bool cpu_avx512_ok();
+/// Whether this CPU (and its OS) runs the AVX-512 kernels built without VNNI or VBMI (F, BW, VL, DQ, plus the AVX2
+/// floor): Skylake-SP / -X and Cascade Lake, which cpu_avx512_ok() turns away.  The NVFP4 and MXFP4 expert rows
+/// have such a build (the `_base` functions); the other formats take their AVX2 kernels there.
+bool cpu_avx512_base_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and the ggml dot products).
 bool cpu_avx2_ok();
