@@ -13,7 +13,6 @@
 #include "basalt/log.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/memory.hpp"
-#include "basalt/prefill/dense_f16.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt_iq.hpp"
@@ -26,7 +25,6 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
-namespace d16 = basalt::prefill::dense16;
 namespace mmq = basalt::prefill::mmq;
 
 namespace {
@@ -34,10 +32,10 @@ namespace {
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
 constexpr int kTypeMxfp4 = 39;
-// Below sm_89 the FP8 tensor cores are missing: each dense MXFP8 matrix is expanded to scaled FP16 rows in a working
-// buffer and multiplied on the FP16 tensor cores (prefill/dense_f16.hpp).  The MXFP4 experts run on the int8 tensor cores
+// Below sm_89 the FP8 tensor cores are missing: each dense MXFP8 matrix is expanded to BF16 (exactly) into a working
+// buffer and multiplied by cuBLAS against BF16 rows. The MXFP4 experts run on the int8 tensor cores
 // (prefill/moe_mxfp4_i8.hpp, launched through mmq::Context); when one second card computes the prompt's pairs
-// (prompt_peer.cpp), both cards use the FP16 fallback GEMM instead (prefill/moe_mxfp8.cu).  kInt8Rows rows of
+// (prompt_peer.cpp), both cards use the FP16 fallback GEMM instead (prefill/moe_mxfp8.cu). kInt8Rows rows of
 // the dense MLP's FP32 H are held between the two products.
 constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
 constexpr int64_t kInt8Rows = 8192;
@@ -682,24 +680,23 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
-// y [rows][m.rows] = x [rows][m.K] . m^T: the weights and the rows in slices that fit the two working buffers, each with its
-// rows' scales behind it.
-void PromptPath::dense_f16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    const int64_t K = m.K, fit = kDenseBytes / (2 * K + 4) / 256 * 256;   // whole tiles
-    float *sw = (float*) (dense_w_ + fit * K), *sx = (float*) (dense_x_ + fit * K);
-    for (int64_t n0 = 0; n0 < m.rows; n0 += fit) {
-        const int64_t n = std::min(fit, m.rows - n0);
-        d16::scale_weights(m.w + (size_t) n0 * (K / 128) * 132, n, K, dense_w_, sw, st);
+// y [rows][m.rows] = x [rows][m.K] . m^T: the weights and the rows in slices that fit the two working buffers.
+void PromptPath::dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    const int64_t K = m.K, fit = kDenseBytes / (2 * K);
+    const int64_t n_step = fit / 16 * 16;
+    for (int64_t n0 = 0; n0 < m.rows; n0 += n_step) {
+        const int64_t n = std::min(n_step, m.rows - n0);
+        mx::dequant_weights_bf16(m.w + (size_t) n0 * (K / 128) * 132, n, K, dense_w_, st);
         for (int r = 0; r < rows; r += (int) fit) {
             const int part = (int) std::min<int64_t>(fit, rows - r);
-            d16::scale_rows(x + (size_t) r * K, part, K, dense_x_, sx, st);
-            d16::product(dense_w_, sw, n, K, dense_x_, sx, part, y + (size_t) r * m.rows + n0, m.rows, st);
+            bk::f32_to_bf16_bulk(x + (size_t) r * K, dense_x_, (int64_t) part * K, st);
+            gemm_bf16(dense_w_, n, K, dense_x_, part, y + (size_t) r * m.rows + n0, m.rows, false, st);
         }
     }
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    if (kPreSm89) return dense_f16(m, x, rows, y, st);
+    if (kPreSm89) return dense_bf16(m, x, rows, y, st);
     plan_rows(rows, st);
     mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
     mx::Product p = one(m, xq_, rows);
@@ -712,9 +709,9 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
     if (kPreSm89) {   // H in FP32
         for (int r = 0; r < rows; r += (int) kInt8Rows) {
             const int part = (int) std::min<int64_t>(kInt8Rows, rows - r);
-            dense_f16(up, x + (size_t) r * up.K, part, h_, st);
+            dense_bf16(up, x + (size_t) r * up.K, part, h_, st);
             relu2(h_, h_, (int64_t) part * up.rows, m_.geo().clamp, st);
-            dense_f16(down, h_, part, y + (size_t) r * down.rows, st);
+            dense_bf16(down, h_, part, y + (size_t) r * down.rows, st);
         }
         return;
     }
