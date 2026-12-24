@@ -417,6 +417,25 @@ public:
                text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
+    /// The rows a periodic series fills for this history, capped by the window; 0 when none applies.
+    int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
+                      const int32_t* drafts, int count) const {
+        const int k = index.propose_series(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
+                                           [this](std::string_view s) { return text_tokenizer.whole_id(s); });
+        if (k > 0 && count > 0 && out[0] != drafts[0]) return 0;
+        // Only pay for a larger target shape when the proposal fills it.
+        return k == rows - 1 ? k : std::min(k, basalt::spec::DraftPolicy::kMaxT - 1);
+    }
+    // The next full series window may be shorter if the KV pages can hold fewer rows.
+    bool series_continues(const basalt::model::ModelSession& session, const basalt::spec::SuffixDrafter& index,
+                          size_t generated, int rows, int64_t pos, int64_t room, int32_t* out) const {
+        const int limit = session.window_limit(pos);
+        if (limit > 0 && limit < rows) {
+            if (!session.skip_draft_for_series(limit)) return false;
+            rows = limit;
+        }
+        return room >= rows && series_window(index, generated, rows, out, nullptr, 0) == rows - 1;
+    }
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};
