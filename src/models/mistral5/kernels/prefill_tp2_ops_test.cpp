@@ -6,6 +6,7 @@
 //           rms_norm_fp8_halves_kshard (width 3072 and 768) at ragged rows in {129, 2047, 14856, 16383} ->
 //           ranks bit-identical (0 byte diffs) and cosine >= 0.999 vs FP64 CPU reference.
 // Exit 77 if no CUDA device (Test 2 skips gracefully if < 2 P2P GPUs).
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
@@ -981,6 +982,11 @@ void test_pf_turbo_and_moe_sort() {
 #include "prefill_tp2_ops_test_sp.inc"
 
 int main() {
+    if (!basalt::core::cuda_cc_supports_tp2()) {
+        std::printf("SKIP mistral5_prefill_tp2_ops_test: TP=2 prefill requires sm_120, build targets sm_%d\n",
+                    basalt::core::kCudaCC);
+        return 77;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { std::printf("SKIP mistral5_prefill_tp2_ops_test: no CUDA device\n"); return 77; }
     test_gdp_scan_prompt_tp2(); test_tp_sliced_fp8_halves(); test_gdp_conv_prep_gram_prompt();

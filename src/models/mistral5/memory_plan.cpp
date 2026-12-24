@@ -5,6 +5,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/mx_screen.hpp"
@@ -105,6 +106,10 @@ struct TensorDense {
 constexpr uint64_t kTensorLinkBytes = 4ull << 20;
 
 void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan& p) {
+    if (!core::cuda_cc_supports_tp2()) {
+        p.why = "mistral5: gpu-mode tensor requires sm_120 or newer; this build targets " + core::cuda_cc_name();
+        return;
+    }
     const model::LoadRequest& req = ask.req;
     const Geometry& g = pk.geo;
     const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
