@@ -465,7 +465,7 @@ bm::LoadRequest make_req(const std::string& model_path, const std::string& profi
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (basalt::core::kCudaCC < 120) {
+    if (!basalt::core::cuda_cc_supports_tp2()) {
         std::printf("mistral5_tp2_parity: SKIP (TP=2 requires sm_120, build targets sm_%d)\n", basalt::core::kCudaCC);
         return kSkipCode;
     }

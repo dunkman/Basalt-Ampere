@@ -982,7 +982,7 @@ void test_pf_turbo_and_moe_sort() {
 #include "prefill_tp2_ops_test_sp.inc"
 
 int main() {
-    if (basalt::core::kCudaCC < 120) {
+    if (!basalt::core::cuda_cc_supports_tp2()) {
         std::printf("SKIP mistral5_prefill_tp2_ops_test: TP=2 prefill requires sm_120, build targets sm_%d\n",
                     basalt::core::kCudaCC);
         return 77;

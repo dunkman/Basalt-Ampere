@@ -539,8 +539,10 @@ bool Mistral5Model::upload_ksplit_tp2(std::string& err) {
 
 model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadPlan& reads, int file) {
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
-    if (core::kCudaCC < 120)
-        return fail("gpu-mode tensor requires sm_120 or newer; this build targets " + core::cuda_cc_name());
+    if (!core::cuda_cc_supports_tp2())
+        return {model::Status::Error,
+                core::refuse_settings("mistral5: gpu-mode tensor requires sm_120 or newer; this build targets " +
+                                      core::cuda_cc_name())};
     std::string err;
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");

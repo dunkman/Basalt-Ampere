@@ -17,6 +17,9 @@ inline constexpr int kCudaCC = BASALT_CUDA_CC;          ///< 120 or 121
 inline constexpr int kCudaCCMajor = kCudaCC / 10;
 inline constexpr int kCudaCCMinor = kCudaCC % 10;
 
+/// Whether this build supports the two-card TP=2 tensor-parallel kernels.
+inline constexpr bool cuda_cc_supports_tp2() { return kCudaCC >= 120; }
+
 /// Whether a card of compute capability major.minor runs this build's main kernels.
 inline constexpr bool cuda_cc_is_ours(int major, int minor) { return major == kCudaCCMajor && minor == kCudaCCMinor; }
 
