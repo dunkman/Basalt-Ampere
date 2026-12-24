@@ -8,6 +8,7 @@
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
 // Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
 // Exits 77 (skip) without two GPUs or a model path.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
@@ -464,6 +465,10 @@ bm::LoadRequest make_req(const std::string& model_path, const std::string& profi
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (basalt::core::kCudaCC < 120) {
+        std::printf("mistral5_tp2_parity: SKIP (TP=2 requires sm_120, build targets sm_%d)\n", basalt::core::kCudaCC);
+        return kSkipCode;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
         std::printf("mistral5_tp2_parity: SKIP (< 2 CUDA GPUs)\n");

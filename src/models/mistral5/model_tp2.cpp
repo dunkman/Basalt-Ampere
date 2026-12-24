@@ -6,6 +6,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
@@ -538,6 +539,8 @@ bool Mistral5Model::upload_ksplit_tp2(std::string& err) {
 
 model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadPlan& reads, int file) {
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
+    if (core::kCudaCC < 120)
+        return fail("gpu-mode tensor requires sm_120 or newer; this build targets " + core::cuda_cc_name());
     std::string err;
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
