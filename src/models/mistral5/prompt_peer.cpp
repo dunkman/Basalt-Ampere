@@ -72,7 +72,7 @@ bool PromptPath::open_peer_run() {
     // experts_peer -> expert_products reads every MoE layer's blobs as MXFP4 (and the native selective_ path needs no
     // peer), so a native/IQ or mixed pack must not enable the run: its experts are copied in to the main card instead.
     if (!host_peer_run_supported(m_.pack().experts, (size_t) m_.geo().n_moe)) {
-        basalt::log::info("basalt mistral5", "prompt: the second card's host path is MXFP4-only and this pack has a "
+        basalt::log::warn("basalt mistral5", "prompt: the second card's host path is MXFP4-only and this pack has a "
                   "non-MXFP4 MoE layer, so its experts are copied in instead");
         return true;
     }
