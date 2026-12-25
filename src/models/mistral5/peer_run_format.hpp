@@ -1,7 +1,7 @@
 // src/models/mistral5/peer_run_format.hpp - which packs the host peer run (PromptPath::open_peer_run) can serve: its
 // experts_peer -> expert_products reads every MoE layer's blobs as MXFP4, so a pack with any other MoE layer format
-// (native/IQ or mixed) must leave the run off and have its experts copied in to the main card instead. Reading a
-// native/IQ blob as MXFP4 produces non-finite expert products (repro: Q8_0 2304/2304, IQ2_XXS 1215/2304 non-finite).
+// (native/IQ or mixed) must leave the run off and have its experts copied in to the main card instead; reading such
+// a blob as MXFP4 produces non-finite expert products.
 #pragma once
 
 #include <cstddef>
