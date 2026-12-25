@@ -174,7 +174,7 @@ over another mix of text.
 
 Decode windows feed the experts on a card 16-bit activations (the tensor-core tiles, the main card's and a peer's), and the
 experts the CPU computes 8-bit activations (q8_1, one scale per 32 values), as does the main card's share beside a peer or a
-layer split while experts spill: the two measure the same over the whole suite (KLD 0.0713 with 8-bit, 0.0708 with 16-bit,
+layer split while experts spill and, below sm_90, every card's NVFP4 experts outside tensor mode: the two measure the same over the whole suite (KLD 0.0713 with 8-bit, 0.0708 with 16-bit,
 top-1 about 93.65% for both). Quantizing them to FP4 as well (W4A4, calibrated per-layer scales)
 raised KLD over the whole suite from 0.0718 to 0.1074 and lowered top-1 from 93.62% to 92.08%, most of it on chat and
 multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the experts as FP4 products, which costs nothing
