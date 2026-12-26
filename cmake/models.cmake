@@ -39,10 +39,16 @@ message(STATUS "basalt: models ${BASALT_MODELS}")
 
 # The registration list the composition root (src/models/builtin.cpp) expands, one entry per built model.
 set(_basalt_registrations "")
+set(_basalt_resolved "")
 foreach(_m IN LISTS BASALT_MODELS)
   string(APPEND _basalt_registrations "BASALT_BUILT_MODEL(${_m})\n")
+  string(APPEND _basalt_resolved "${_m}\n")
 endforeach()
 file(CONFIGURE OUTPUT ${CMAKE_BINARY_DIR}/generated/builtin_models.inc CONTENT "${_basalt_registrations}" @ONLY)
+# The resolved (post-"all"-expansion) list, one model per line, for build gates:
+# they must compare against what BASALT_MODELS selected, not BASALT_BUILTIN_MODELS,
+# or any subset build (-DBASALT_MODELS=deepseek41;...) fails the "every model" gate.
+file(WRITE ${CMAKE_BINARY_DIR}/generated/builtin_models.txt "${_basalt_resolved}")
 
 # The registry names the models in its error for a pack whose model this build left out.
 string(REPLACE ";" "," _basalt_known "${BASALT_BUILTIN_MODELS}")
