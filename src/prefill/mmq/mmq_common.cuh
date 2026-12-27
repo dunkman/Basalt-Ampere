@@ -26,7 +26,7 @@
 #include "basalt/ggml/ggml_common.h"
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#error "the MMQ kernels require compute capability 8.0 or newer"
+#error "the MMQ kernels are built for compute capability 8.0 / 8.6 / 8.9 (an older peer) and 12.0 only"
 #endif
 
 #define WARP_SIZE 32
@@ -231,9 +231,12 @@ struct ggml_cuda_device_info {
 
 const ggml_cuda_device_info & ggml_cuda_info();
 
+constexpr int kMaxFixupElements = 128 * 128;
+
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
+    virtual bool reserve(size_t size) = 0;
     virtual void * alloc(size_t size, size_t * actual_size) = 0;
     virtual void free(void * ptr, size_t size) = 0;
 };

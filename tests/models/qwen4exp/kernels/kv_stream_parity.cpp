@@ -9,9 +9,10 @@
 //   3. no call overflowed, and the hit/miss counters add up;
 //   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool;
 //   5. that ring saved back (kv_ring_save) over a second host copy gives the first's bytes.
-// INT8, FP16 and Q4_0 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
+// INT8, FP16 and NVFP4 pools. Then the batch windows' form, kv_stream_resolve_seg (run_segments).
 //
 //     build/kv_stream_parity [--bench]
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -57,7 +58,12 @@ struct Pools {   // one K/V pool set of `pages` pages
     k::KvHostPools p;   // reused as a plain pointer bundle
     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
-        if (fmt == k::kKvHybrid) {
+        if (fmt == k::kKvK8V5) {
+            p.k_q80 = host ? halloc<uint8_t>(rows * k::kv_k8v5_key_bytes_per_head((int) s.head_dim))
+                           : dalloc<uint8_t>(rows * k::kv_k8v5_key_bytes_per_head((int) s.head_dim));
+            p.v_q51 = host ? halloc<uint8_t>(rows * k::kv_k8v5_value_bytes_per_head((int) s.head_dim))
+                           : dalloc<uint8_t>(rows * k::kv_k8v5_value_bytes_per_head((int) s.head_dim));
+        } else if (fmt == k::kKvHybrid) {
             p.k_q = host ? halloc<int8_t>(rows * s.head_dim) : dalloc<int8_t>(rows * s.head_dim);
             p.k_scale = host ? halloc<uint16_t>(rows * 4) : dalloc<uint16_t>(rows * 4);
             const size_t qb = rows * k::kv_q4_bytes_per_head((int) s.head_dim);
@@ -79,8 +85,24 @@ struct Pools {   // one K/V pool set of `pages` pages
     k::QsaAttnPools attn(const int32_t* table) const {
         k::QsaAttnPools a;
         a.k_pool = p.k_pool; a.v_pool = p.v_pool; a.k_q = p.k_q; a.v_q = p.v_q; a.k_scale = p.k_scale;
-        a.v_scale = p.v_scale; a.k_q4 = p.k_q4; a.v_q4 = p.v_q4; a.page_table = table;
+        a.v_scale = p.v_scale; a.k_q4 = p.k_q4; a.v_q4 = p.v_q4; a.k_q80 = p.k_q80; a.v_q51 = p.v_q51;
+        a.page_table = table;
+        a.kv_fp4 = p.k_q4 != nullptr;   // the packed pool holds NVFP4 blocks
         return a;
+    }
+    void release(bool host) {
+        auto drop = [&](void* ptr) {
+            if (!ptr) return;
+            if (host) {
+                cudaPointerAttributes a{};
+                if (cudaPointerGetAttributes(&a, ptr) == cudaSuccess && a.hostPointer) cudaFreeHost(a.hostPointer);
+            } else {
+                cudaFree(ptr);
+            }
+        };
+        drop(p.k_pool); drop(p.v_pool); drop(p.k_q); drop(p.v_q); drop(p.k_scale); drop(p.v_scale);
+        drop(p.k_q4); drop(p.v_q4); drop(p.k_q80); drop(p.v_q51);
+        p = k::KvHostPools{};
     }
 };
 
@@ -92,7 +114,7 @@ void append(const Pools& pl, const int32_t* table, const int32_t* step, const fl
         k::kv_append_q8_step(pl.p.k_q, pl.p.k_q, pl.p.k_scale, pl.p.k_scale, table, step, kc, kc, s, nullptr,
                              host ? &hk : nullptr);
         k::kv_append_q4_step(pl.p.v_q4, pl.p.v_q4, table, step, vc, vc, s, nullptr, host ? &hv : nullptr);
-    } else if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host);
+    } else if (fmt == k::kKvQ4) k::kv_append_q4_step(pl.p.k_q4, pl.p.v_q4, table, step, kc, vc, s, nullptr, host, true);
     else if (fmt == k::kKvInt8) k::kv_append_q8_step(pl.p.k_q, pl.p.v_q, pl.p.k_scale, pl.p.v_scale, table, step, kc, vc, s, nullptr, host);
     else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host);
 }
@@ -150,7 +172,7 @@ std::vector<HostArray> host_arrays(const Pools& x, const Pools& y, int fmt, cons
 }
 
 bool run(int fmt) {
-    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
+    const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "nvfp4" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
@@ -226,16 +248,21 @@ bool run(int fmt) {
         if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0) {
             if (bad++ < 5) std::fprintf(stderr, "  %s pos %lld n_q %d: streamed attention differs\n", name, (long long) pos, n_q);
         }
+        // the resolve leaves its miss count and arrival count at zero for the next call
+        {
+            int32_t ctl[k::kKvCtlInts];
+            ck(cudaMemcpy(ctl, m.ctl, sizeof(ctl), cudaMemcpyDeviceToHost), "ctl");
+            if (ctl[10] != 0 || ctl[12] != 0)
+                if (bad++ < 5) std::fprintf(stderr, "  %s pos %lld: resolve left ctl[10]=%d ctl[12]=%d\n", name, (long long) pos, ctl[10], ctl[12]);
+        }
         // the map inverts itself
         ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
         ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
-        int64_t resident = 0;
         for (int64_t bk = 0; bk < n_blocks; ++bk) {
             if (pt[bk] < -1 || pt[bk] >= n_slots || (pt[bk] >= 0 && sb[pt[bk]] != bk)) {
                 if (bad++ < 5) std::fprintf(stderr, "  map broken at block %lld (table %d)\n", (long long) bk, pt[bk]);
                 break;
             }
-            resident += pt[bk] >= 0;
         }
         for (int64_t sl = 0; sl < n_slots; ++sl)
             if (sb[sl] >= 0 && pt[sb[sl]] != sl) { if (bad++ < 5) std::fprintf(stderr, "  slot %lld not in the table\n", (long long) sl); break; }
@@ -295,14 +322,22 @@ bool run(int fmt) {
 //      map inverts itself;
 //   4. no overflow, a slot's resolve calls equal the windows it was in, and the pools evict.
 // --bench: the segment resolve against one solo resolve per slot, in steady state and cold (every block missing).
-bool run_segments(bool bench) {
-    const int fmt = k::kKvInt8, NS = 4, RESIDENT = NS - 1;
+bool run_segments(bool bench, int fmt) {
+    const int NS = 4, RESIDENT = NS - 1;
+    const char* fname = fmt == k::kKvQ4 ? "nvfp4" : "int8";
+    const int mode = fmt == k::kKvQ4 ? 6 : 1;   // the segment attention's K/V mode code
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 24000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAXR = k::kQsaSegMaxRows;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     const size_t codes = (size_t) (H * s.page_size * D), scales = (size_t) (H * s.page_size * (D / k::KV_Q8_GROUP) * 2);
-    const size_t run_len[4] = {codes, codes, scales, scales};
+    const size_t q4_len = (size_t) (H * s.page_size) * k::kv_q4_bytes_per_head((int) s.head_dim);
+    const int NR = fmt == k::kKvQ4 ? 2 : 4;   // the pool arrays of the format
+    const size_t run_len[4] = {fmt == k::kKvQ4 ? q4_len : codes, fmt == k::kKvQ4 ? q4_len : codes, scales, scales};
+    auto arrays = [&](const k::KvHostPools& p) {   // the format's arrays, in run_len's order
+        return fmt == k::kKvQ4 ? std::array<const void*, 4>{p.k_q4, p.v_q4, nullptr, nullptr}
+                               : std::array<const void*, 4>{p.k_q, p.v_q, p.k_scale, p.v_scale};
+    };
     std::mt19937 rng(91);
     std::normal_distribution<float> nd(0.f, 1.f);
 
@@ -325,6 +360,7 @@ bool run_segments(bool bench) {
     auto seg_slot = [](const Pools& p, int32_t* table) {
         k::QsaSegSlot e;
         e.k_q = p.p.k_q; e.v_q = p.p.v_q; e.k_scale = p.p.k_scale; e.v_scale = p.p.v_scale; e.page_table = table;
+        e.k_q4 = p.p.k_q4; e.v_q4 = p.p.v_q4; e.kv_fp4 = p.p.k_q4 != nullptr;
         return e;
     };
     std::vector<Pools> ref(NS), pool(NS), twin(NS), host(NS);
@@ -345,8 +381,10 @@ bool run_segments(bool bench) {
     }
     std::vector<std::array<const uint8_t*, 4>> hh(NS);   // the host copies' arrays, read by the CPU
     for (int i = 0; i < NS; ++i)
-        if (i != RESIDENT) hh[i] = {host_of(host[i].p.k_q), host_of(host[i].p.v_q), host_of(host[i].p.k_scale),
-                                    host_of(host[i].p.v_scale)};
+        if (i != RESIDENT) {
+            const auto ar = arrays(host[i].p);
+            for (int r = 0; r < NR; ++r) hh[i][r] = host_of(ar[r]);
+        }
     k::QsaSegSlot* d_str = dalloc<k::QsaSegSlot>(NS);
     k::QsaSegSlot* d_res = dalloc<k::QsaSegSlot>(NS);
     ck(cudaMemcpy(d_str, h_str.data(), NS * sizeof(k::QsaSegSlot), cudaMemcpyHostToDevice), "slots");
@@ -367,7 +405,7 @@ bool run_segments(bool bench) {
     std::vector<float> hk(H * D), hv(H * D), hq(MAXR * NH * D), a((size_t) MAXR * NH * D), b2((size_t) MAXR * NH * D);
     std::vector<int32_t> pt(n_blocks), sb(n_slots);
     std::vector<std::vector<uint8_t>> dl(4);
-    for (int i = 0; i < 4; ++i) dl[i].resize((size_t) n_slots * run_len[i]);
+    for (int i = 0; i < NR; ++i) dl[i].resize((size_t) n_slots * run_len[i]);
     std::vector<int> windows_in(NS, 0);
     std::vector<k::QsaSeg> segs, rows;
     std::vector<int32_t> hids, hst;
@@ -445,8 +483,8 @@ bool run_segments(bool bench) {
         for (int j = 0; j < nseg; ++j) ++windows_in[segs[(size_t) j].slot];
         k::kv_stream_resolve_seg(table(d_str), ids, steps, cap, s, nullptr);
         for (int j = 0; j < nseg; ++j) solo(j);
-        k::qsa_dec_attn_seg(q, table(d_res), 1, ids, steps, cap, s, scratch, out_ref, R, nullptr);
-        k::qsa_dec_attn_seg(q, table(d_str), 1, ids, steps, cap, s, scratch, out_str, R, nullptr);
+        k::qsa_dec_attn_seg(q, table(d_res), mode, ids, steps, cap, s, scratch, out_ref, R, nullptr);
+        k::qsa_dec_attn_seg(q, table(d_str), mode, ids, steps, cap, s, scratch, out_str, R, nullptr);
         for (int j = 0; j < nseg; ++j) solo_attn(j, out_solo);
         ck(cudaDeviceSynchronize(), "window");
         // 1. the attention against the resident pools'
@@ -464,11 +502,17 @@ bool run_segments(bool bench) {
             const int i = segs[(size_t) j].slot;
             if (i == RESIDENT) continue;
             const k::KvStreamMap& m = maps[i];
+            {
+                int32_t ctl[k::kKvCtlInts];
+                ck(cudaMemcpy(ctl, m.ctl, sizeof(ctl), cudaMemcpyDeviceToHost), "ctl");
+                if (ctl[10] != 0 || ctl[12] != 0)
+                    if (bad++ < 5) std::fprintf(stderr, "  segments pos %lld slot %d: resolve left ctl[10]=%d ctl[12]=%d\n", (long long) pos, i, ctl[10], ctl[12]);
+            }
             // 3. on the CPU: the selected blocks resident with the host copy's bytes, and the map inverts itself
             ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
             ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
-            const void* pa[4] = {pool[i].p.k_q, pool[i].p.v_q, pool[i].p.k_scale, pool[i].p.v_scale};
-            for (int r = 0; r < 4; ++r) ck(cudaMemcpy(dl[r].data(), pa[r], dl[r].size(), cudaMemcpyDeviceToHost), "pool");
+            const auto pa = arrays(pool[i].p);
+            for (int r = 0; r < NR; ++r) ck(cudaMemcpy(dl[r].data(), pa[r], dl[r].size(), cudaMemcpyDeviceToHost), "pool");
             std::set<int32_t> blocks;
             const k::QsaSeg& g = segs[(size_t) j];
             for (int t = g.first; t < g.first + g.len; ++t)
@@ -476,7 +520,7 @@ bool run_segments(bool bench) {
             for (int32_t bk : blocks) {
                 const int32_t pg = pt[(size_t) bk];
                 bool ok = pg >= 0 && pg < n_slots;
-                for (int r = 0; ok && r < 4; ++r)
+                for (int r = 0; ok && r < NR; ++r)
                     ok = std::memcmp(dl[r].data() + (size_t) pg * run_len[r], hh[i][r] + (size_t) bk * run_len[r],
                                      run_len[r]) == 0;
                 if (!ok) {
@@ -503,8 +547,8 @@ bool run_segments(bool bench) {
     for (int i = 0; i < NS; ++i) {
         if (i == RESIDENT) continue;
         const k::KvStreamCounters c = k::kv_stream_counters(maps[i]), tc = k::kv_stream_counters(tmaps[i]);
-        std::printf("  segments int8, slot %d: %llu calls in %d windows, %llu block lookups (solo %llu), %llu misses "
-                    "(%.1f%% hit; solo %llu), overflow %d\n", i, (unsigned long long) c.calls, windows_in[i],
+        std::printf("  segments %s, slot %d: %llu calls in %d windows, %llu block lookups (solo %llu), %llu misses "
+                    "(%.1f%% hit; solo %llu), overflow %d\n", fname, i, (unsigned long long) c.calls, windows_in[i],
                     (unsigned long long) c.lookups, (unsigned long long) tc.lookups, (unsigned long long) c.misses,
                     c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0,
                     (unsigned long long) tc.misses, (int) c.overflow);
@@ -512,8 +556,8 @@ bool run_segments(bool bench) {
             c.lookups != tc.lookups || tc.calls != c.calls)
             ++bad;
     }
-    std::printf("  segments int8: %d windows, the attention bitwise the resident pools' and the solo path's, %lld "
-                "selected blocks byte-equal to their host copies; %d failures\n", windows, (long long) checked_blocks, bad);
+    std::printf("  segments %s: %d windows, the attention bitwise the resident pools' and the solo path's, %lld "
+                "selected blocks byte-equal to their host copies; %d failures\n", fname, windows, (long long) checked_blocks, bad);
 
     if (bench && bad == 0) {   // every streamed slot in one window, 4 rows each, at the sequence's end
         cudaEvent_t e0, e1;
@@ -556,13 +600,419 @@ bool run_segments(bool bench) {
     }
     return bad == 0;
 }
+
+// Prefill staging helpers: kv_save_to_host (bulk async D2H) and kv_stage_selected (sparse continuation staging with
+// partial-page cell preservation and VRAM-resident D2D bypass) across all 4 formats and 1/2 KV heads (TP=2 & solo).
+bool run_prefill_staging(bool bench) {
+    const k::QsaShapes base_s = k::qsa_real_shapes();
+    k::QsaShapes s = base_s;
+    const int fmts[4] = {k::kKvInt8, k::kKvF16, k::kKvQ4, k::kKvK8V5};
+    const char* fnames[4] = {"int8", "fp16", "nvfp4", "k8v5"};
+    int bad = 0;
+    k::QsaShapes bad_s = s; bad_s.page_size = 0;
+    if (k::kv_stage_selected_ready(-1, s) || k::kv_stage_selected_ready(99, s) || k::kv_stage_selected_ready(k::kKvInt8, bad_s) ||
+        k::kv_stage_selected(k::QsaAttnPools{}, k::KvHostPools{}, k::kKvInt8, bad_s, 0, 1, 1, nullptr, nullptr, nullptr, nullptr))
+        { std::fprintf(stderr, "  prefill_staging: accepted invalid format/shape\n"); ++bad; }
+    struct PlaneInfo { void* ptr; size_t page_bytes; };
+    auto planes_of = [&](const Pools& pl, int fmt) -> std::vector<PlaneInfo> {
+        const size_t rows = (size_t) (s.n_head_kv * s.page_size);
+        if (fmt == k::kKvK8V5) return {{pl.p.k_q80, rows * k::kv_k8v5_key_bytes_per_head((int) s.head_dim)}, {pl.p.v_q51, rows * k::kv_k8v5_value_bytes_per_head((int) s.head_dim)}};
+        if (fmt == k::kKvQ4) { const size_t n = rows * k::kv_q4_bytes_per_head((int) s.head_dim); return {{pl.p.k_q4, n}, {pl.p.v_q4, n}}; }
+        if (fmt == k::kKvInt8) { const size_t c = rows * (size_t) s.head_dim, sc = rows * (size_t) (s.head_dim / k::KV_Q8_GROUP) * 2; return {{pl.p.k_q, c}, {pl.p.v_q, c}, {pl.p.k_scale, sc}, {pl.p.v_scale, sc}}; }
+        const size_t n = rows * (size_t) s.head_dim * 2;
+        return {{pl.p.k_pool, n}, {pl.p.v_pool, n}};
+    };
+    auto fill_rng = [](std::vector<uint8_t>& buf, std::mt19937& rng) {
+        for (size_t i = 0; i < buf.size(); i += 4) { const uint32_t v = rng(); std::memcpy(buf.data() + i, &v, std::min<size_t>(4, buf.size() - i)); }
+    };
+    auto read_dev = [](const void* ptr, size_t n) { std::vector<uint8_t> out(n); ck(cudaMemcpy(out.data(), ptr, n, cudaMemcpyDeviceToHost), "rd"); return out; };
+    cudaStream_t compute_s = nullptr, history_s = nullptr;
+    cudaEvent_t ev_avail = nullptr, ev_app = nullptr, ev_hist_done = nullptr;
+    ck(cudaStreamCreateWithFlags(&compute_s, cudaStreamNonBlocking), "cs"); ck(cudaStreamCreateWithFlags(&history_s, cudaStreamNonBlocking), "hs");
+    for (cudaEvent_t* ep : {&ev_avail, &ev_app, &ev_hist_done}) ck(cudaEventCreateWithFlags(ep, cudaEventDisableTiming), "ev");
+    for (const int64_t kv_heads : {int64_t{2}, int64_t{1}}) {
+        s = base_s; s.n_head_kv = kv_heads; s.n_head = 8 * kv_heads;
+    for (int fi = 0; fi < 4; ++fi) {
+        const int fmt = fmts[fi]; if (!k::kv_stage_selected_ready(fmt, s)) { ++bad; continue; }
+        const int bad0 = bad; constexpr int64_t kPages = 2048, kB0 = 257, kB1 = 1539;
+        Pools stage, host, res; stage.alloc(kPages, s, fmt, false); host.alloc(kPages, s, fmt, true); res.alloc(kPages / 2, s, fmt, false);
+        const auto sp = planes_of(stage, fmt), hp = planes_of(host, fmt), rp = planes_of(res, fmt);
+        std::mt19937 rng(1337u + 17u * (unsigned) fi);
+        std::vector<std::vector<uint8_t>> src_bytes(sp.size());
+        for (size_t a = 0; a < sp.size(); ++a) {
+            src_bytes[a].resize((size_t) kPages * sp[a].page_bytes); fill_rng(src_bytes[a], rng);
+            ck(cudaMemcpy(sp[a].ptr, src_bytes[a].data(), src_bytes[a].size(), cudaMemcpyHostToDevice), "stage fill");
+            std::memset((void*) host_of(hp[a].ptr), 0xA5, src_bytes[a].size());
+        }
+        int32_t* ident = dalloc<int32_t>(kPages);
+        { std::vector<int32_t> h_id((size_t) kPages); for (int64_t p = 0; p < kPages; ++p) h_id[(size_t) p] = (int32_t) p;
+          ck(cudaMemcpy(ident, h_id.data(), h_id.size() * 4, cudaMemcpyHostToDevice), "ident"); }
+        // 1. kv_save_to_host subrange [kB0, kB1) parity with unique PRNG bytes per page.
+        ck(cudaDeviceSynchronize(), "setup");
+        if (!k::kv_save_to_host(stage.attn(ident), host.p, fmt, kB0, kB1, s, history_s)) ++bad;
+        ck(cudaStreamSynchronize(history_s), "save_to_host sync");
+        for (size_t a = 0; a < sp.size(); ++a) {
+            const uint8_t* h = host_of(hp[a].ptr); const size_t pb = sp[a].page_bytes;
+            for (int64_t p = 0; p < kPages; ++p)
+                for (size_t j = 0; j < pb; ++j)
+                    if (h[(size_t) p * pb + j] != (p >= kB0 && p < kB1 ? src_bytes[a][(size_t) p * pb + j] : (uint8_t) 0xA5)) {
+                        std::fprintf(stderr, "  save_to_host %s plane %zu page %lld mismatch\n", fnames[fi], a, (long long) p);
+                        ++bad; p = kPages; break;
+                    }
+        }
+        // 2. kv_stage_selected: PRNG pages, shuffled resident slots, cap=2051 exclusive tail cols, rem 0..3, D2D canary.
+        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+        constexpr int64_t kRows = 16;
+        int32_t *ids_d = dalloc<int32_t>((size_t) (kRows * cap)), *steps_d = dalloc<int32_t>((size_t) (kRows * k::kStepCount));
+        uint32_t* mask_d = dalloc<uint32_t>((size_t) ((kPages + 31) / 32));
+        if (kv_heads == 2 && fi == 0) {
+            auto rej = [&](const int32_t* id, const int32_t* st, uint32_t* mk) {
+                return k::kv_stage_selected(stage.attn(ident), host.p, fmt, s, 16, 1, 4, id, st, mk, compute_s);
+            };
+            if (rej(nullptr, steps_d, mask_d) || rej(ids_d, nullptr, mask_d) || rej(ids_d, steps_d, nullptr) ||
+                rej(reinterpret_cast<const int32_t*>((uintptr_t) ids_d + 1), steps_d, mask_d) ||
+                rej(ids_d, reinterpret_cast<const int32_t*>((uintptr_t) steps_d + 1), mask_d) ||
+                rej(ids_d, steps_d, reinterpret_cast<uint32_t*>((uintptr_t) mask_d + 1)) || cudaGetLastError() != cudaSuccess)
+                { std::fprintf(stderr, "  prefill_staging: accepted null/misaligned ids/steps/mask\n"); ++bad; }
+        }
+        int32_t* res_pt_d = dalloc<int32_t>(kPages);
+        std::vector<int32_t> res_pt((size_t) kPages, -1), perm((size_t) kPages), slots((size_t) (kPages / 2));
+        for (int64_t i = 0; i < kPages; ++i) perm[(size_t) i] = (int32_t) i;
+        for (int64_t i = 0; i < kPages / 2; ++i) slots[(size_t) i] = (int32_t) i;
+        std::shuffle(perm.begin(), perm.end(), rng); std::shuffle(slots.begin(), slots.end(), rng);
+        for (int64_t i = 0; i < kPages / 2; ++i) res_pt[(size_t) perm[(size_t) i]] = slots[(size_t) i];
+        ck(cudaMemcpy(res_pt_d, res_pt.data(), (size_t) kPages * 4, cudaMemcpyHostToDevice), "res_pt");
+
+        for (const int rem : {0, 1, 2, 3}) {
+            const int64_t past = 4096 + rem, hist_pages = (past + s.page_size - 1) / s.page_size;
+            for (int mode = 0; mode < 3; ++mode) {   // 0: host only, 1: resident D2D, 2: resident D2D canary (^0x3C)
+                const bool with_res = mode > 0, canary = mode == 2;
+                for (size_t a = 0; a < sp.size(); ++a) {
+                    const size_t pb = sp[a].page_bytes, total = (size_t) kPages * pb;
+                    std::memcpy(const_cast<uint8_t*>(host_of(hp[a].ptr)), src_bytes[a].data(), total);
+                    std::vector<uint8_t> rbuf((size_t) (kPages / 2) * pb), st_init(total, 0x5A);
+                    for (int64_t p = 0; p < kPages; ++p)
+                        if (res_pt[(size_t) p] >= 0) {
+                            const size_t sl = (size_t) res_pt[(size_t) p];
+                            for (size_t j = 0; j < pb; ++j)
+                                rbuf[sl * pb + j] = (uint8_t) (src_bytes[a][(size_t) p * pb + j] ^ (canary ? 0x3Cu : 0u));
+                        }
+                    ck(cudaMemcpy(rp[a].ptr, rbuf.data(), rbuf.size(), cudaMemcpyHostToDevice), "res fill");
+                    if (rem > 0) {
+                        const size_t cb = pb / (size_t) (s.n_head_kv * s.page_size), pbase = (size_t) (hist_pages - 1) * pb;
+                        for (int64_t h_i = 0; h_i < s.n_head_kv; ++h_i)
+                            for (int64_t c_i = rem; c_i < s.page_size; ++c_i)
+                                std::memset(st_init.data() + pbase + (size_t) (h_i * s.page_size + c_i) * cb, 0xC3, cb);
+                    }
+                    ck(cudaMemcpy(sp[a].ptr, st_init.data(), total, cudaMemcpyHostToDevice), "stage init");
+                }
+                std::vector<int32_t> h_ids((size_t) (kRows * cap), -1), h_steps((size_t) (kRows * k::kStepCount), 0);
+                std::vector<uint8_t> want_page((size_t) hist_pages, 0);
+                const int64_t widths[10] = {0, 31, 32, 33, 255, 256, 257, 2048, cap, 128}, tail_pg[3] = {1017, 1019, 1021};
+                for (int64_t r = 0; r < kRows; ++r) {
+                    const int64_t w = r < 10 ? widths[r] : 160;
+                    if (w == 0) continue;
+                    if (r == 8 && cap >= 2051) {
+                        h_steps[(size_t) (r * k::kStepCount + k::kStepWidth)] = (int32_t) cap;
+                        for (int64_t c = 0; c < 2048; ++c) { h_ids[(size_t) (r * cap + c)] = (int32_t) c; want_page[(size_t) (c / s.page_size)] = 1; }
+                        for (int64_t ki = 0; ki < 3 && 2048 + ki < cap; ++ki) {
+                            h_ids[(size_t) (r * cap + 2048 + ki)] = (int32_t) (tail_pg[ki] * s.page_size + (ki % s.page_size));
+                            want_page[(size_t) tail_pg[ki]] = 1;
+                        }
+                        continue;
+                    }
+                    auto sel = selection(past - 48, std::min<int64_t>(cap, w), rng);
+                    if (r == 1 && rem > 0) {
+                        sel.push_back((int32_t) (past - 1)); sel.push_back((int32_t) past);
+                        std::sort(sel.begin(), sel.end()); sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
+                        if ((int64_t) sel.size() > cap) sel.resize((size_t) cap);
+                    }
+                    sel.erase(std::remove_if(sel.begin(), sel.end(), [&](int32_t cell) {
+                        const int64_t pg = cell / s.page_size;
+                        return pg == tail_pg[0] || pg == tail_pg[1] || pg == tail_pg[2];
+                    }), sel.end());
+                    h_steps[(size_t) (r * k::kStepCount + k::kStepWidth)] = (int32_t) sel.size();
+                    for (size_t j = 0; j < sel.size(); ++j) {
+                        h_ids[(size_t) (r * cap) + j] = sel[j];
+                        if (sel[j] >= 0 && sel[j] < past) want_page[(size_t) (sel[j] / s.page_size)] = 1;
+                    }
+                }
+                ck(cudaMemcpy(ids_d, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+                ck(cudaMemcpy(steps_d, h_steps.data(), h_steps.size() * 4, cudaMemcpyHostToDevice), "steps");
+                ck(cudaDeviceSynchronize(), "setup");
+                const k::QsaAttnPools res_pools = res.attn(res_pt_d);
+                if (!k::kv_stage_selected(stage.attn(ident), host.p, fmt, s, past, kRows, cap, ids_d, steps_d, mask_d,
+                                          compute_s, with_res ? &res_pools : nullptr)) ++bad;
+                ck(cudaStreamSynchronize(compute_s), "stage_selected sync");
+                for (size_t a = 0; a < sp.size(); ++a) {
+                    const size_t pb = sp[a].page_bytes, cb = pb / (size_t) (s.n_head_kv * s.page_size);
+                    const auto got = read_dev(sp[a].ptr, (size_t) kPages * pb);
+                    for (int64_t p = 0; p < kPages; ++p) {
+                        const bool sel_p = p < hist_pages && want_page[(size_t) p] != 0;
+                        const bool is_part = (rem > 0 && p == hist_pages - 1), use_c = canary && res_pt[(size_t) p] >= 0;
+                        for (int64_t h_i = 0; h_i < s.n_head_kv; ++h_i)
+                            for (int64_t c_i = 0; c_i < s.page_size; ++c_i) {
+                                const size_t off = (size_t) p * pb + (size_t) (h_i * s.page_size + c_i) * cb;
+                                const bool keep_new = is_part && c_i >= rem;
+                                for (size_t j = 0; j < cb; ++j)
+                                    if (got[off + j] != (keep_new ? (uint8_t) 0xC3 : !sel_p ? (uint8_t) 0x5A
+                                                         : (uint8_t) (src_bytes[a][off + j] ^ (use_c ? 0x3Cu : 0u)))) {
+                                        std::fprintf(stderr, "  stage_selected %s rem=%d mode=%d plane=%zu p=%lld mismatch\n",
+                                                     fnames[fi], rem, mode, a, (long long) p);
+                                        ++bad; p = kPages; h_i = s.n_head_kv; c_i = s.page_size; break;
+                                    }
+                            }
+                    }
+                }
+            }
+        }
+        // 2b. Single-row selection (rows == 1) with exclusive tail columns 2048..2050.
+        {
+            const int64_t past = 4096, hist_pages = past / s.page_size;
+            for (size_t a = 0; a < sp.size(); ++a) ck(cudaMemset(sp[a].ptr, 0x5A, (size_t) kPages * sp[a].page_bytes), "1r");
+            std::vector<int32_t> h_ids((size_t) cap, -1), h_steps((size_t) k::kStepCount, 0);
+            std::vector<uint8_t> wp((size_t) hist_pages, 0);
+            h_steps[k::kStepWidth] = (int32_t) cap;
+            for (int64_t c = 0; c < cap; ++c) { h_ids[(size_t) c] = (int32_t) (c < 2048 ? c % 128 : 4000 + (c - 2048) * 8); wp[(size_t) (h_ids[(size_t) c] / s.page_size)] = 1; }
+            ck(cudaMemcpy(ids_d, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "1r");
+            ck(cudaMemcpy(steps_d, h_steps.data(), h_steps.size() * 4, cudaMemcpyHostToDevice), "1r");
+            ck(cudaDeviceSynchronize(), "1r setup");
+            if (!k::kv_stage_selected(stage.attn(ident), host.p, fmt, s, past, 1, cap, ids_d, steps_d, mask_d, compute_s, nullptr)) ++bad;
+            ck(cudaStreamSynchronize(compute_s), "1r sync");
+            for (size_t a = 0; a < sp.size(); ++a) {
+                const size_t pb = sp[a].page_bytes; const auto got = read_dev(sp[a].ptr, (size_t) kPages * pb);
+                for (int64_t p = 0; p < kPages; ++p)
+                    for (size_t j = 0; j < pb; ++j)
+                        if (got[(size_t) p * pb + j] != (p < hist_pages && wp[(size_t) p] ? src_bytes[a][(size_t) p * pb + j] : (uint8_t) 0x5A)) { ++bad; p = kPages; break; }
+            }
+        }
+        // 3. Two-stream full -> sparse -> full transitions + real kv_stream_resolve + distinct appends + resident updates.
+        {
+            constexpr int64_t kSeqPages = 1536, kSlots = k::kKvStreamMinSlots, kPast = 4096, kAppT = 256;
+            const int64_t b0 = kPast / s.page_size, b1 = (kPast + kAppT) / s.page_size, b2 = (kPast + 2 * kAppT) / s.page_size;
+            Pools href, hnew, sref, snew, rref, rnew;
+            href.alloc(kSeqPages, s, fmt, true); hnew.alloc(kSeqPages, s, fmt, true);
+            sref.alloc(kSeqPages, s, fmt, false); snew.alloc(kSeqPages, s, fmt, false);
+            rref.alloc(kSlots, s, fmt, false); rnew.alloc(kSlots, s, fmt, false);
+            const auto hrp = planes_of(href, fmt), hnp = planes_of(hnew, fmt), srp = planes_of(sref, fmt),
+                       snp = planes_of(snew, fmt), rrp = planes_of(rref, fmt), rnp = planes_of(rnew, fmt);
+            for (size_t a = 0; a < hrp.size(); ++a) {
+                std::vector<uint8_t> init_b((size_t) kSeqPages * hrp[a].page_bytes); fill_rng(init_b, rng);
+                std::memcpy(const_cast<uint8_t*>(host_of(hrp[a].ptr)), init_b.data(), init_b.size());
+                std::memcpy(const_cast<uint8_t*>(host_of(hnp[a].ptr)), init_b.data(), init_b.size());
+            }
+            k::KvStreamMap smap{dalloc<int32_t>(kSeqPages), dalloc<int32_t>(kSlots), dalloc<int32_t>(kSlots), dalloc<int32_t>(kSlots),
+                                dalloc<int32_t>(k::kKvCtlInts), dalloc<int32_t>(kSlots), dalloc<int32_t>(kSlots), kSeqPages, kSlots};
+            ck(cudaDeviceSynchronize(), "smap setup");
+            k::kv_stream_reset(smap, compute_s);
+            auto upload_sel = [&](int64_t n_kv, int64_t w, int64_t past_lim, std::vector<uint8_t>* want_out, bool pin_app) {
+                std::vector<int32_t> qi((size_t) (4 * cap), -1), qs((size_t) (4 * k::kStepCount), 0);
+                for (int q = 0; q < 4; ++q) {
+                    auto sel = selection(n_kv, w, rng);
+                    if (pin_app && q == 0) {
+                        for (int64_t p = b0; p < b2 && (int64_t) sel.size() < cap; p += 2) sel.push_back((int32_t) (p * s.page_size));
+                        std::sort(sel.begin(), sel.end()); sel.erase(std::unique(sel.begin(), sel.end()), sel.end());
+                    }
+                    qs[(size_t) (q * k::kStepCount + k::kStepWidth)] = (int32_t) sel.size();
+                    for (size_t j = 0; j < sel.size(); ++j) {
+                        qi[(size_t) (q * cap) + j] = sel[j];
+                        if (want_out && sel[j] >= 0 && sel[j] < past_lim) (*want_out)[(size_t) (sel[j] / s.page_size)] = 1;
+                    }
+                }
+                ck(cudaMemcpyAsync(ids_d, qi.data(), qi.size() * 4, cudaMemcpyHostToDevice, compute_s), "qi");
+                ck(cudaMemcpyAsync(steps_d, qs.data(), qs.size() * 4, cudaMemcpyHostToDevice, compute_s), "qs");
+            };
+            // Resolve across [0, b2) so appended pages in [b0, b2) are resident in smap before appending.
+            for (int call = 0; call < 2; ++call) { upload_sel(kPast + 2 * kAppT, 1024, kPast, nullptr, true); k::kv_stream_resolve(smap, rnew.attn(smap.page_table), hnew.p, fmt, ids_d, steps_d, 4, cap, s, compute_s); }
+            ck(cudaStreamSynchronize(compute_s), "resolve");
+            std::vector<int32_t> h_smap_pt((size_t) kSeqPages);
+            ck(cudaMemcpy(h_smap_pt.data(), smap.page_table, (size_t) kSeqPages * 4, cudaMemcpyDeviceToHost), "smap pt");
+            for (size_t a = 0; a < rrp.size(); ++a) ck(cudaMemcpy(rrp[a].ptr, rnp[a].ptr, (size_t) kSlots * rrp[a].page_bytes, cudaMemcpyDeviceToDevice), "clone");
+
+            const size_t kv_n = (size_t) kAppT * (size_t) s.n_head_kv * (size_t) s.head_dim;
+            std::vector<float> h_kf(2 * kv_n), h_vf(2 * kv_n); std::vector<uint16_t> h_kb(2 * kv_n), h_vb(2 * kv_n);
+            std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+            for (size_t i = 0; i < 2 * kv_n; ++i) {
+                h_kf[i] = dist(rng); h_vf[i] = dist(rng);
+                uint32_t bk = 0, bv = 0; std::memcpy(&bk, &h_kf[i], 4); std::memcpy(&bv, &h_vf[i], 4);
+                h_kb[i] = (uint16_t) (bk >> 16); h_vb[i] = (uint16_t) (bv >> 16);
+            }
+            float *d_kf = dalloc<float>(2 * kv_n), *d_vf = dalloc<float>(2 * kv_n);
+            uint16_t *d_kb = dalloc<uint16_t>(2 * kv_n), *d_vb = dalloc<uint16_t>(2 * kv_n);
+            ck(cudaMemcpy(d_kf, h_kf.data(), 2 * kv_n * 4, cudaMemcpyHostToDevice), "kf"); ck(cudaMemcpy(d_vf, h_vf.data(), 2 * kv_n * 4, cudaMemcpyHostToDevice), "vf");
+            ck(cudaMemcpy(d_kb, h_kb.data(), 2 * kv_n * 2, cudaMemcpyHostToDevice), "kb"); ck(cudaMemcpy(d_vb, h_vb.data(), 2 * kv_n * 2, cudaMemcpyHostToDevice), "vb");
+            ck(cudaDeviceSynchronize(), "app setup");
+            auto do_append = [&](const Pools& rp_t, const Pools& st_t, const Pools* hw_t, int64_t pos, size_t slice, bool bf16, cudaStream_t st) {
+                const k::KvHostPools* hp_w = hw_t ? &hw_t->p : nullptr;
+                const size_t off = slice * kv_n;
+                if (fmt == k::kKvQ4) {
+                    if (bf16) k::kv_append_fp4_bf16(rp_t.p.k_q4, rp_t.p.v_q4, smap.page_table, pos, kAppT, d_kb + off, d_vb + off, s, st, hp_w, &st_t.p);
+                    else k::kv_append_q4(rp_t.p.k_q4, rp_t.p.v_q4, smap.page_table, pos, kAppT, d_kf + off, d_vf + off, s, st, hp_w, &st_t.p, true);
+                } else if (fmt == k::kKvK8V5) {
+                    k::kv_append_k8v5(rp_t.p.k_q80, rp_t.p.v_q51, smap.page_table, pos, kAppT, d_kf + off, d_vf + off, s, st,
+                                      hp_w ? hp_w->k_q80 : nullptr, hp_w ? hp_w->v_q51 : nullptr, st_t.p.k_q80, st_t.p.v_q51);
+                } else {
+                    const auto st_p = planes_of(st_t, fmt), rp_p = planes_of(rp_t, fmt);
+                    const int64_t pb0 = pos / s.page_size, pb1 = (pos + kAppT) / s.page_size;
+                    for (size_t a = 0; a < st_p.size(); ++a) {
+                        const size_t pb = st_p[a].page_bytes, src_pg = 37u + slice * 100u;
+                        ck(cudaMemcpyAsync((uint8_t*) st_p[a].ptr + (size_t) pb0 * pb, host_of(hrp[a].ptr) + src_pg * pb,
+                                           (size_t) (pb1 - pb0) * pb, cudaMemcpyHostToDevice, st), "synth");
+                        for (int64_t p = pb0; p < pb1; ++p)
+                            if (h_smap_pt[(size_t) p] >= 0)
+                                ck(cudaMemcpyAsync((uint8_t*) rp_p[a].ptr + (size_t) h_smap_pt[(size_t) p] * pb,
+                                                   (const uint8_t*) st_p[a].ptr + (size_t) p * pb, pb, cudaMemcpyDeviceToDevice, st), "synth r");
+                        if (hw_t) ck(cudaMemcpyAsync(const_cast<uint8_t*>(host_of(planes_of(*hw_t, fmt)[a].ptr)) + (size_t) pb0 * pb,
+                                                     (const uint8_t*) st_p[a].ptr + (size_t) pb0 * pb,
+                                                     (size_t) (pb1 - pb0) * pb, cudaMemcpyDeviceToHost, st), "synth h");
+                    }
+                }
+            };
+            auto async_save = [&](int64_t sb0, int64_t sb1) {
+                ck(cudaEventRecord(ev_app, compute_s), "ev"); ck(cudaStreamWaitEvent(history_s, ev_app, 0), "wait");
+                if (!k::kv_save_to_host(snew.attn(ident), hnew.p, fmt, sb0, sb1, s, history_s)) ++bad;
+                ck(cudaEventRecord(ev_hist_done, history_s), "ev");
+            };
+            auto async_stage = [&](int64_t nb) {
+                ck(cudaEventRecord(ev_avail, compute_s), "ev"); ck(cudaStreamWaitEvent(history_s, ev_avail, 0), "wait");
+                if (!k::kv_stage_from_host(snew.attn(ident), hnew.p, fmt, nb, s, history_s)) ++bad;
+                ck(cudaEventRecord(ev_hist_done, history_s), "ev"); ck(cudaStreamWaitEvent(compute_s, ev_hist_done, 0), "wait");
+            };
+
+            if (!k::kv_stage_from_host(sref.attn(ident), href.p, fmt, b0, s, compute_s)) ++bad;
+            do_append(rref, sref, &href, kPast, 0, true, compute_s);
+            do_append(rref, sref, &href, kPast + kAppT, 1, true, compute_s);
+            ck(cudaStreamSynchronize(compute_s), "ref sync");
+
+            // Step A: overlapped full H2D [0, b0) -> stage-only append slice 0 at [b0, b1) -> async bulk D2H [b0, b1)
+            async_stage(b0); do_append(rnew, snew, nullptr, kPast, 0, true, compute_s); async_save(b0, b1);
+            // Step B: sparse transition at past=kPast+kAppT (waits on shared ev_hist_done, appends slice 1 at [b1, b2), D2H, sparse stage < b1)
+            ck(cudaStreamWaitEvent(compute_s, ev_hist_done, 0), "wait");
+            for (size_t a = 0; a < snp.size(); ++a) ck(cudaMemsetAsync(snp[a].ptr, 0x33, (size_t) b1 * snp[a].page_bytes, compute_s), "clr");
+            do_append(rnew, snew, nullptr, kPast + kAppT, 1, true, compute_s); async_save(b1, b2);
+            std::vector<uint8_t> sp_want((size_t) b1, 0);
+            upload_sel(kPast + 2 * kAppT, 512, kPast + kAppT, &sp_want, true);
+            const k::QsaAttnPools rnew_p = rnew.attn(smap.page_table);
+            if (!k::kv_stage_selected(snew.attn(ident), hnew.p, fmt, s, kPast + kAppT, 4, cap, ids_d, steps_d, mask_d, compute_s, &rnew_p)) ++bad;
+            ck(cudaStreamSynchronize(compute_s), "sync sparse");
+            for (size_t a = 0; a < snp.size(); ++a) {
+                const size_t pb = snp[a].page_bytes;
+                const auto g_ref = read_dev(srp[a].ptr, (size_t) b2 * pb), g_new = read_dev(snp[a].ptr, (size_t) b2 * pb);
+                for (size_t p = 0; p < (size_t) b2; ++p)
+                    if ((p >= (size_t) b1 || sp_want[p]) && std::memcmp(g_ref.data() + p * pb, g_new.data() + p * pb, pb) != 0) {
+                        std::fprintf(stderr, "  two_stream sparse %s plane %zu page %zu mismatch\n", fnames[fi], a, p);
+                        ++bad; break;
+                    }
+            }
+            // Step C: full overlapped H2D [0, b2) on history_s (FIFO after Step B D2H), verifying host, stage, resident.
+            async_stage(b2);
+            ck(cudaStreamSynchronize(compute_s), "sync c"); ck(cudaStreamSynchronize(history_s), "sync h");
+            for (size_t a = 0; a < hrp.size(); ++a) {
+                const size_t pb = hrp[a].page_bytes;
+                if (std::memcmp(host_of(hrp[a].ptr), host_of(hnp[a].ptr), (size_t) b2 * pb) != 0 ||
+                    read_dev(srp[a].ptr, (size_t) b2 * pb) != read_dev(snp[a].ptr, (size_t) b2 * pb) ||
+                    read_dev(rrp[a].ptr, (size_t) kSlots * pb) != read_dev(rnp[a].ptr, (size_t) kSlots * pb)) {
+                    std::fprintf(stderr, "  two_stream final %s plane %zu mismatch\n", fnames[fi], a);
+                    ++bad;
+                }
+            }
+            if (fmt == k::kKvQ4) {   // also verify FP32 kv_append_q4 bulk D2H + resident parity with distinct slice 0 at [b1, b2)
+                do_append(rref, sref, &href, kPast + kAppT, 0, false, compute_s);
+                do_append(rnew, snew, nullptr, kPast + kAppT, 0, false, compute_s); async_save(b1, b2);
+                ck(cudaStreamSynchronize(compute_s), "sync"); ck(cudaStreamSynchronize(history_s), "sync");
+                for (size_t a = 0; a < hrp.size(); ++a)
+                    if (std::memcmp(host_of(hrp[a].ptr), host_of(hnp[a].ptr), (size_t) b2 * hrp[a].page_bytes) != 0 ||
+                        read_dev(rrp[a].ptr, (size_t) kSlots * hrp[a].page_bytes) != read_dev(rnp[a].ptr, (size_t) kSlots * hrp[a].page_bytes)) ++bad;
+            }
+            for (void* p : {(void*) d_kf, (void*) d_vf, (void*) d_kb, (void*) d_vb, (void*) smap.page_table, (void*) smap.slot_block,
+                            (void*) smap.slot_stamp, (void*) smap.slot_ref, (void*) smap.ctl, (void*) smap.miss_block, (void*) smap.miss_slot}) cudaFree(p);
+            href.release(true); hnew.release(true); sref.release(false); snew.release(false); rref.release(false); rnew.release(false);
+        }
+        cudaFree(ident); cudaFree(ids_d); cudaFree(steps_d); cudaFree(mask_d); cudaFree(res_pt_d);
+        stage.release(false); host.release(true); res.release(false);
+        std::printf("  prefill_staging %s h=%lld: save_to_host + stage_selected (PRNG, rem 0..3, cap=%lld, D2D canary, two-stream) %s\n",
+                    fnames[fi], (long long) kv_heads, (long long) cap, bad == bad0 ? "ok" : "FAIL");
+    }
+    }
+    s = base_s;
+
+    for (cudaEvent_t ev : {ev_avail, ev_app, ev_hist_done}) ck(cudaEventDestroy(ev), "destroy ev");
+    ck(cudaStreamDestroy(compute_s), "destroy cs"); ck(cudaStreamDestroy(history_s), "destroy hs");
+    if (bench && bad == 0) {
+        cudaEvent_t e0, e1; ck(cudaEventCreate(&e0), "e0"); ck(cudaEventCreate(&e1), "e1");
+        auto time_ms = [&](auto&& fn_call) {
+            fn_call(); ck(cudaDeviceSynchronize(), "warm"); ck(cudaEventRecord(e0, nullptr), "e0");
+            for (int it = 0; it < 10; ++it) fn_call();
+            ck(cudaEventRecord(e1, nullptr), "e1"); ck(cudaEventSynchronize(e1), "sync");
+            float ms = 0; ck(cudaEventElapsedTime(&ms, e0, e1), "el"); return ms / 10.0f;
+        };
+        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+        for (const int fmt : {k::kKvInt8, k::kKvQ4}) {
+            const char* fn = fmt == k::kKvQ4 ? "nvfp4" : "int8";
+            const double bb = (double) k::kv_block_bytes(s, fmt);
+            for (const int64_t past : {int64_t{131072}, int64_t{450000}}) {
+                const int64_t pages = (past + s.page_size - 1) / s.page_size, n_slots = 6144;
+                Pools stage, host, res; stage.alloc(pages, s, fmt, false); host.alloc(pages, s, fmt, true); res.alloc(n_slots, s, fmt, false);
+                int32_t *ident = dalloc<int32_t>(pages), *res_pt_d = dalloc<int32_t>(pages);
+                uint32_t* mask_d = dalloc<uint32_t>((size_t) ((pages + 31) / 32));
+                std::vector<int32_t> res_pt((size_t) pages, -1);
+                for (int64_t p = 0; p < n_slots && p < pages; ++p) res_pt[(size_t) (pages - 1 - p)] = (int32_t) p;
+                ck(cudaMemcpy(res_pt_d, res_pt.data(), (size_t) pages * 4, cudaMemcpyHostToDevice), "pt");
+                const k::QsaAttnPools res_pools = res.attn(res_pt_d);
+                const float ms_full = time_ms([&] { if (!k::kv_stage_from_host(stage.attn(ident), host.p, fmt, pages, s, nullptr)) ++bad; });
+                const float ms_save = time_ms([&] { if (!k::kv_save_to_host(stage.attn(ident), host.p, fmt, 0, 2048, s, nullptr)) ++bad; });
+                const double full_mb = (double) pages * bb / 1e6, save_mb = 2048.0 * bb / 1e6;
+                std::printf("bench prefill %s past=%lld: full_stage %.3f ms (%.1f MB, %.1f GB/s) | save_8k %.3f ms (%.2f MB, %.1f GB/s)\n",
+                            fn, (long long) past, ms_full, full_mb, full_mb / ms_full, ms_save, save_mb, save_mb / ms_save);
+                for (const int64_t rows : {int64_t{512}, int64_t{2048}}) {
+                    std::mt19937 rng(42u + (unsigned) rows);
+                    std::vector<int32_t> h_ids((size_t) (rows * cap), -1), h_steps((size_t) (rows * k::kStepCount), 0);
+                    std::uniform_int_distribution<int64_t> recent(std::max<int64_t>(0, pages - n_slots), pages - 1), far(0, pages - 1);
+                    std::vector<int64_t> pool_far(std::min<int64_t>(pages, rows * 4 + 512));
+                    for (auto& x : pool_far) x = far(rng);
+                    std::uniform_int_distribution<size_t> pick_far(0, pool_far.size() - 1);
+                    std::vector<uint8_t> uniq((size_t) pages, 0);
+                    for (int64_t r = 0; r < rows; ++r) {
+                        h_steps[(size_t) (r * k::kStepCount + k::kStepWidth)] = 2048;
+                        for (int64_t j = 0; j < 512; ++j) {
+                            const int64_t p = (j & 1) ? recent(rng) : pool_far[pick_far(rng)];
+                            uniq[(size_t) p] = 1;
+                            for (int c = 0; c < 4; ++c) h_ids[(size_t) (r * cap) + j * 4 + c] = (int32_t) (p * 4 + c);
+                        }
+                    }
+                    int64_t n_uniq = 0, n_res = 0;
+                    for (int64_t p = 0; p < pages; ++p) if (uniq[(size_t) p]) { ++n_uniq; if (res_pt[(size_t) p] >= 0) ++n_res; }
+                    int32_t *ids_d = dalloc<int32_t>((size_t) (rows * cap)), *steps_d = dalloc<int32_t>((size_t) (rows * k::kStepCount));
+                    ck(cudaMemcpy(ids_d, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "ids");
+                    ck(cudaMemcpy(steps_d, h_steps.data(), h_steps.size() * 4, cudaMemcpyHostToDevice), "steps");
+                    const float ms_pcie = time_ms([&] { if (!k::kv_stage_selected(stage.attn(ident), host.p, fmt, s, past, rows, cap, ids_d, steps_d, mask_d, nullptr, nullptr)) ++bad; });
+                    const float ms_d2d = time_ms([&] { if (!k::kv_stage_selected(stage.attn(ident), host.p, fmt, s, past, rows, cap, ids_d, steps_d, mask_d, nullptr, &res_pools)) ++bad; });
+                    const double all_mb = (double) n_uniq * bb / 1e6, pcie_mb = (double) (n_uniq - n_res) * bb / 1e6;
+                    std::printf("  sparse T=%lld (%lld/%lld pages = %.1f%%, %lld resident): pcie_only %.3f ms (%.2f MB, %.1f GB/s, %.2fx) | d2d_bypass %.3f ms (%.2f MB PCIe, %.1f GB/s eff, %.2fx)\n",
+                                (long long) rows, (long long) n_uniq, (long long) pages, 100.0 * (double) n_uniq / (double) pages, (long long) n_res,
+                                ms_pcie, all_mb, all_mb / ms_pcie, ms_full / ms_pcie, ms_d2d, pcie_mb, all_mb / ms_d2d, ms_full / ms_d2d);
+                    cudaFree(ids_d); cudaFree(steps_d);
+                }
+                cudaFree(ident); cudaFree(res_pt_d); cudaFree(mask_d);
+                stage.release(false); host.release(true); res.release(false);
+            }
+        }
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+    }
+    return bad == 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+    const bool prefill_only = argc > 1 && std::strcmp(argv[1], "--prefill-only") == 0;
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
-    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), h = run(k::kKvHybrid), d = run_segments(bench);
-    if (!a || !b || !c || !h || !d) ++g_fail;
+    if (prefill_only) {
+        if (!run_prefill_staging(false)) ++g_fail;
+    } else if (!run(k::kKvInt8) || !run(k::kKvF16) || !run(k::kKvQ4) || !run(k::kKvHybrid) ||
+               !run_segments(bench, k::kKvInt8) || !run_segments(false, k::kKvQ4) || !run_prefill_staging(bench)) {
+        ++g_fail;
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

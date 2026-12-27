@@ -16,14 +16,21 @@ namespace basalt::platform {
 struct BackingSweep {
     uint64_t released_bytes = 0;     ///< decommitted by this sweep
     uint64_t released_regions = 0;
-    uint64_t kept_bytes = 0;         ///< new backing regions with pages in RAM (evicted content): left committed
+    uint64_t kept_bytes = 0;         ///< new regions retained by the sweep
     uint64_t total_released = 0;     ///< every region released and still decommitted
+    bool evictions = false;          ///< the process had an eviction since the last sweep (or its count is unreadable): new regions kept
 };
 
-/// Decommits the eviction backing of the GPU allocations made since the last sweep: committed private regions with
-/// PAGE_READWRITE | PAGE_WRITECOMBINE none of whose pages is in the working set.  A region is judged once, on the
-/// first sweep that sees it, so content an eviction wrote and the OS paged out later is never discarded.
+/// Exclude the driver's existing write-combined allocations before the model starts to allocate.
+void protect_vram_context();
+
+/// Only consider large, whole allocations created after context setup. A resident page or an eviction
+/// since the previous sweep rules out release. Working-set absence alone cannot identify driver buffers.
 BackingSweep release_vram_backing();
+
+/// A sweep may release new regions only when the process's eviction count was read and has not moved since the last
+/// sweep (`last` is 0 before the first): any eviction since then may have written a region first seen now.
+inline bool backing_quiet(bool read, uint64_t evicted, uint64_t last) { return read && evicted == last; }
 
 /// Commits every released region again.  Returns the bytes committed; `refused` gets those the commit limit refused.
 uint64_t restore_vram_backing(uint64_t* refused = nullptr);

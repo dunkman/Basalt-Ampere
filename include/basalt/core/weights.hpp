@@ -157,11 +157,17 @@ public:
     /// scales [ne1] at `scales` (WeightRef::fp8_scales), both on the table's device; both null: a row this device does
     /// not hold (resident false).  False when the row exists.
     bool add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales);
+    /// Add a row the dense pool does not hold: a BF16 matrix of `ne1` x `ne0` at `data` on the table's device, in the
+    /// kind the BF16 projections and reads take (WeightKind::Bf16InF32, the high 16 bits of each element's container
+    /// are the value).  `data` null: a row this device does not hold (resident false).  False when the row exists.
+    bool add_bf16(const std::string& name, int64_t ne0, int64_t ne1, const void* data);
     /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
     bool set_i8(const std::string& name, const void* codes, const void* scales);
     /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
     /// already has one.
     bool set_native(const std::string& name, const void* data, int type, void* q8_1_scratch);
+    /// Update a row's dimensions (and optionally data/bytes) after tensor-parallel sharding.
+    bool set_shape(const std::string& name, int64_t ne0, int64_t ne1, const void* data = nullptr, uint64_t bytes = 0);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

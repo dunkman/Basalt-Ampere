@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "loop_adapter.hpp"
+#include "../meta.hpp"
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
@@ -60,7 +61,7 @@ bool parse_safetensors(const std::vector<uint8_t>& buf, std::map<std::string, Sa
     }
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, buf.data(), 8);
-    if (hdr_len == 0 || 8 + hdr_len > buf.size()) {
+    if (hdr_len == 0 || hdr_len > buf.size() - 8) {
         err = "invalid safetensors header length";
         return false;
     }
@@ -199,6 +200,10 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
     la.reset();
     if (o.loop_path.empty()) return true;
 
+    if (shape_of(g) != kA3bShape || g.dense() || g.n_layers != 40 || g.qsa_interval != 4 || g.hc != 4) {
+        error = "--loop requires Qwen4-35B-A3B";
+        return false;
+    }
     std::filesystem::path in_path(o.loop_path);
     std::filesystem::path json_path, st_path;
     std::error_code ec;
@@ -277,6 +282,10 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
         return false;
     }
 
+    if (json_passes < 2 || json_passes > 3) {
+        error = "loop adapter num_passes must be 2 or 3";
+        return false;
+    }
     int num_passes = (int) json_passes;
     if (o.loop_depth > 0) {
         if (o.loop_depth > (int) json_passes) {
@@ -285,10 +294,10 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
             return false;
         }
         if (o.loop_depth < (int) json_passes) {
-            basalt::log::warn("basalt loop", "--loop-depth %d < adapter num_passes %lld; pass gates were folded for T=%lld",
-                              o.loop_depth, (long long) json_passes, (long long) json_passes);
+            basalt::log::warn("basalt loop", "--loop-depth %lld < adapter num_passes %lld; pass gates were folded for T=%lld",
+                              (long long) o.loop_depth, (long long) json_passes, (long long) json_passes);
         }
-        num_passes = o.loop_depth;
+        num_passes = (int) o.loop_depth;
     }
 
     const Json* ml = cfg.get("mixer_layers");
@@ -302,6 +311,10 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
         if (lid < core_start || lid >= core_end) {
             error = "mixer layer " + std::to_string(lid) + " outside core [" + std::to_string(core_start) + "," +
                     std::to_string(core_end) + ")";
+            return false;
+        }
+        if (std::find(mixer_layers.begin(), mixer_layers.end(), lid) != mixer_layers.end()) {
+            error = "duplicate loop mixer layer " + std::to_string(lid);
             return false;
         }
         mixer_layers.push_back(lid);
@@ -318,7 +331,7 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
     if (auto it = entries.find("workspace_entry.entry_a_t"); it != entries.end() && it->second.shape.size() == 2) {
         rank = it->second.shape[1];
     }
-    if (rank <= 0 || (rank % 2) != 0) {
+    if (rank <= 0 || rank > hc * hidden_size || (rank % 2) != 0) {
         error = "invalid loop adapter rank " + std::to_string(rank);
         return false;
     }
@@ -438,6 +451,8 @@ bool load_loop_adapter(const Options& o, const basalt::core::ModelGeometry& g, s
     }
 
     uint64_t h = 14695981039346656037ull;
+    // The same tensor bytes can run with different core bounds, mixer locations or normalization.
+    h = fnv1a_step(h, json_bytes.data(), json_bytes.size());
     h = fnv1a_step(h, st_bytes.data(), st_bytes.size());
     h = fnv1a_step(h, &num_passes, sizeof(num_passes));
     h = fnv1a_step(h, &la.loopcd_omega_, sizeof(la.loopcd_omega_));

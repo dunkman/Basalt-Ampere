@@ -21,7 +21,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     if (tid < n) {
         const int32_t e = s_ids[tid];
         // an id past the table or repeated within its token goes to the CPU pool: a device group then holds at most
-        // one entry per token (kDmMaxEnt, the persistent kernels' shared rows)
+        // one entry per token (at most the window rows; the persistent kernels run a longer group as tiles)
         bool ok = e >= 0 && e < a.n_expert;
         for (int j = tid - tid % a.k; ok && j < tid; ++j) ok = s_ids[j] != e;
         s_kind[tid] = ok ? dm_tier(a, e) : -1;
@@ -117,8 +117,12 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         void* xq = plan ? a.xq : a.xq_pub;
         if (i < nv) {   // n_embd is a multiple of 256: whole warps
             const float xi = a.x[i];
-            if (plan || npeers > 0 || a.rows) q8_1_store(xi, (block_q8_1*) xq, i);
+            if (plan || ((npeers > 0 || a.rows) && !a.xh)) q8_1_store(xi, (block_q8_1*) xq, i);
             if (pub && s_ncpu > 0) a.x_m[i] = xi;
+            // the peers' f16 rows: the first eight values of a 16-value group write its pairs (v_j, v_{j+8})
+            if (pub && a.xh && (npeers > 0 || a.rows) && (i & 15) < 8)
+                ((uint32_t*) a.xh_m)[(i >> 4) * 8 + (i & 7)] =
+                    pack_half2(xi, a.x[i + 8]);
         }
         if (plan && a.sh_gw != nullptr) {   // the shared expert's gate: this block's 256 products, warps summed in order
             __shared__ float s_gp[kDmThreads / 32];
@@ -134,7 +138,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
                 a.sh_part[blockIdx.x - 1] = gs;
             }
         }
-        if (pub && (npeers > 0 || a.rows)) {
+        if (pub && !a.xh && (npeers > 0 || a.rows)) {
             __syncthreads();
             // this block's 8 q8_1 blocks (288 bytes) to mapped memory, 16 bytes per thread
             const long long b0 = (long long) (blockIdx.x - 1) * (kDmThreads / 32);
@@ -146,17 +150,19 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
         }
     }
     if (!pub) return;
-    __threadfence_system();
+    // system-scope fences only in the last arriving block, not once per block: each publishing block fences GPU scope before arriving
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;
         if (arrived == gridDim.x) {
+            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
             *a.ctr = 0u;
-            if (a.stats != nullptr) a.stats[0] = dm_clock();
             __threadfence_system();
+            if (a.stats != nullptr) a.stats[0] = dm_clock();
             // the peer's word: the ring, the tokens and whether it has entries (it fetches nothing otherwise)
-            *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
-                                                 (a.rows ? 1u << 29 : 0u);
+            doorbell_store_release(a.peer_seq_m, a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u));
             dm_xring_doorbells(a, s_nx);
             *(volatile uint32_t*) a.host_seq_m = a.ring;
             __threadfence_system();
@@ -174,7 +180,7 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
         dm_stat_record(stats, plan, layer);
         return;
     }
-    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (*peer_done < ring) spin_pause();
+    if (plan->counts[2] > 0 && (trigger & 2) == 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) spin_pause();
     if (plan->counts[3] > 0) while (*host_flag < ring) spin_pause();
     __threadfence_system();
     pdl_wait();   // started during the down kernel: its rows are complete once this returns

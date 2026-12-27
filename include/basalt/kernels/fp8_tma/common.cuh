@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/cuda_cc.hpp"
+#include "basalt/kernels/fp8_mma.cuh"
 #include "basalt/log.hpp"
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -115,7 +116,7 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// On sm_100+, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
+// On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
@@ -131,14 +132,13 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
-    (void) c0; (void) c1; (void) c2; (void) c3;
-    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    // Decode may enter with a nonzero accumulator in unscaled units.
+    constexpr float inv = 1.0f / e4m3::kProductScale;
+    c0 *= inv; c1 *= inv; c2 *= inv; c3 *= inv;
+    e4m3::mma_scaled(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1);
+    c0 *= e4m3::kProductScale; c1 *= e4m3::kProductScale;
+    c2 *= e4m3::kProductScale; c3 *= e4m3::kProductScale;
 #endif
 }
 

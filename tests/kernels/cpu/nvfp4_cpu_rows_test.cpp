@@ -58,8 +58,6 @@ constexpr float kCapG = 1.5f, kCapU = 1.f;
 float card_softcap(float g, float u) { return (kCapG * std::tanh(g / kCapG)) * (1.0f / (1.0f + std::exp(-g))) * (kCapU * std::tanh(u / kCapU)); }
 double card_softcap(double g, double u) { return kCapG * std::tanh(g / kCapG) / (1 + std::exp(-g)) * (kCapU * std::tanh(u / kCapU)); }
 
-// `limited`: the SwiGLU limit at the median |gate/up| of the reference, so about half the values are capped or clamped;
-// `softcap`: the softcapped SwiGLU, its caps near the values' spread so that tanh bends them
 // Avx512Base runs where ggml's AVX-512 dot (a VNNI build) may not: its bitwise reference is its own single-token rows,
 // and on a CPU with VNNI the VNNI build's rows too, which they must equal bit for bit.
 int base_reference(bool gate, const uint8_t* w, size_t stride, size_t up, int n, const void* const* act, int T,
@@ -78,6 +76,8 @@ int base_reference(bool gate, const uint8_t* w, size_t stride, size_t up, int n,
     return bad;
 }
 
+// `limited`: the SwiGLU limit at the median |gate/up| of the reference, so about half the values are capped or clamped;
+// `softcap`: the softcapped SwiGLU, its caps near the values' spread so that tanh bends them
 int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited = false, bool softcap = false) {
     constexpr int T = 8;
     const bool wide = mode == Mode::Avx512;
@@ -345,9 +345,8 @@ int main() {
         bad += check(5120, 24, true, false, m, true);   // the DeepSeek geometry with its SwiGLU limit
         bad += check(2560, 72, true, false, m, false, true);   // the Inkling geometry with its softcapped SwiGLU
         bad += check(2304, 40, false, false, m);
-        // the Qwen4-35B-A3B geometry (gate/up over 2048 values, down over 512): every mode against the same double
-        // reference, so the AVX2 builds and the AVX-512 rows agree to twice its tolerance
-        bad += check(2048, 96, true, false, m);
+        // Qwen4-35B-A3B's gate/up is 512 rows of 2048 values; its down rows take 512 values.
+        bad += check(2048, 512, true, false, m);
         bad += check(512, 130, false, false, m);
         bad += check_extremes(m);
     }

@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -15,7 +16,8 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.live import AnswerNowRefused, LiveRequests  # noqa: E402
-from serve.service import REASONING_CLOSE, Service  # noqa: E402
+from serve.service_core import REASONING_CLOSE  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -181,11 +183,18 @@ class AnswerNowServer(unittest.TestCase):
                 with urllib.request.urlopen(req, timeout=30) as r:
                     rid = r.headers["X-Request-Id"]
                     self.assertTrue(self.engine.thinking.wait(10))
-                    code, b = self.answer_now({"request_id": rid})
+                    busy, = [s for s in self.request("/slots")[2] if s["is_processing"]]
+                    status = self.request("/status")[2]
+                    frame = self.httpd.router.metrics(self.svc, include_slots=True)
+                    for row in (busy, status, frame["slots"][busy["id"]]):
+                        self.assertEqual((row["request_id"], row["request_state"]), (rid, "thinking"))
+                    code, b = self.answer_now({"request_id": busy["request_id"]})
                     self.assertEqual((code, b["request_id"], b["state"]), (200, rid, "thinking"), b)
                     raw = r.read().decode()
                 self.check_closed(path, True, raw, rid)
                 self.assertTrue(rid.startswith("chatcmpl-" if "chat" in path else "msg_"))
+                self.assertNotIn("request_id", self.request("/status")[2])
+                self.assertFalse(any("request_id" in s for s in self.request("/slots")[2]))
 
     def test_by_the_clients_request_id(self):
         self.engine.thinking.clear()
@@ -198,6 +207,17 @@ class AnswerNowServer(unittest.TestCase):
         th.join(30)
         self.check_closed("/v1/chat/completions", False, out["r"][2], b["request_id"])
         code, b = self.answer_now({"request_id": "quecto-7"})       # afterwards: finished
+        self.assertEqual((code, b["error"]["state"], b["error"]["code"]), (409, "finished", "not_thinking"))
+
+    def test_a_delivered_reply_is_finished_before_its_handler_ends(self):
+        # The handler closes the live entry only after it has written the reply; a client that asks in between hears
+        # "finished", the state the generation left, not the state the reply was in while it was written.
+        self.engine.THOUGHT = "Short. "
+        with mock.patch.object(self.httpd.router.live, "close"):     # the handler's finally has not run yet
+            code, _, _ = self.request("/v1/chat/completions", self.chat_body("/v1/chat/completions", False),
+                                      {"x-client-request-id": "late-close"})
+            self.assertEqual(code, 200)
+            code, b = self.answer_now({"request_id": "late-close"})
         self.assertEqual((code, b["error"]["state"], b["error"]["code"]), (409, "finished", "not_thinking"))
 
     def test_a_window_that_ends_inside_a_character_goes_on_to_a_clean_point(self):
@@ -261,7 +281,7 @@ class AnswerNowServer(unittest.TestCase):
         self.assertEqual(props["basalt"], {"version": None, "capabilities": ["answer_now", "logprobs", "documents"]})
         self.assertEqual(set(props), {"default_generation_settings", "total_slots", "model_alias", "chat_template",
                                       "modalities", "models_autoload", "is_sleeping", "chat_template_caps", "basalt"})
-        self.engine.info = {"version": "0.4.0"}
+        self.svc.build = {"version": "0.4.0", "commit": "4503d9a78a"}    # the binary's --version, read once at start
         _, _, props = self.request("/props")
         self.assertEqual((props["build_info"], props["basalt"]["version"]), ("basalt 0.4.0", "0.4.0"))
         # "video" while the encoder reads video, and not when it found no FFmpeg
@@ -423,6 +443,39 @@ class Inkling2AnswerNow(unittest.TestCase):
         finally:
             proceed.set()
             proceed_end.set()
+            httpd.shutdown()
+            httpd.server_close()
+
+
+
+class AnswerNowRawCompletion(unittest.TestCase):
+    """A raw completion has no thinking to close: once its reply is out, answer now refuses it as finished."""
+
+    def test_a_delivered_completion_is_finished_before_its_handler_ends(self):
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "hello"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def post(path, body, headers=None):
+            req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                         headers={"Content-Type": "application/json", **(headers or {})})
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        try:
+            with mock.patch.object(httpd.router.live, "close"):     # the handler's finally has not run yet
+                code, _ = post("/v1/completions", {"model": "basalt", "prompt": "hi", "max_tokens": 5},
+                               {"x-client-request-id": "raw-1"})
+                self.assertEqual(code, 200)
+                code, b = post("/v1/answer_now", {"request_id": "raw-1"})
+            self.assertEqual(code, 409, b)
+            self.assertEqual((b["error"]["state"], b["error"]["code"]), ("finished", "not_thinking"))
+        finally:
             httpd.shutdown()
             httpd.server_close()
 

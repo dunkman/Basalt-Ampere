@@ -19,8 +19,8 @@ void nvfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void nvfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, float sd, const void* const* act, int nt,
                          float* const* out, int r0, int r1);
 
-/// The same three, built without AVX-512 VNNI or VBMI (`vpmaddubsw` + `vpmaddwd` in place of `vpdpbusd`, bitwise equal
-/// results): callable where cpu_avx512_base_ok(), for the CPUs cpu_avx512_ok() turns away.
+/// The same three without VNNI or VBMI (`vpmaddubsw` + `vpmaddwd` in place of `vpdpbusd`), bitwise equal: callable
+/// where cpu_avx512_base_ok().
 bool nvfp4_512_fits_base(int n_embd, int n_ff) noexcept;
 void nvfp4_512_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
                             const SwiGlu& glu, const void* const* act, int nt, float* const* ff, int r0, int r1);

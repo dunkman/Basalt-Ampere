@@ -48,6 +48,7 @@ public:
     ~Dflash2Weights();
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, float target_eps, void* stream);
     uint64_t bytes() const { return bytes_; }
+    uint64_t fold_reclaim_bytes() const;
 
     Dflash2Geometry geo;
     int n_vocab = 0;
@@ -143,6 +144,7 @@ public:
     bool ensure(int64_t positions, std::string& err);
     void trim(int64_t positions);
     uint64_t backing_bytes() const;
+    uint64_t pool_held_bytes() const;
     bool out_of_memory() const;
     bool usable() const;
 

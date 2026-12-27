@@ -1,16 +1,23 @@
 # Adaptive expert tier
 
-Flash-Next only. The GPUs hold part of the experts. The adaptive tier counts what the conversation routes to and, in rounds beside decode, moves the most
+The adaptive tier applies to Qwen3.8-Flash-Next and Qwen4-35B-A3B when the GPUs hold only part of the experts. It counts
+what the conversation routes to and, in rounds beside decode, moves the most
 used experts into VRAM. The defaults are the fastest the project measured.
 
 ## How a round works
 
 Routing counts rank the experts not in VRAM. A round swaps the most-routed ones in for the least-routed resident ones. A server round
 takes three windows: copy out, copy in on a side stream, then use. Counts decay after each round. On the main card every layer ranks
-together; on a peer card the main card takes its share first. Moving experts changes rounding, so a token's output depends on where the experts were when it ran. Rounds count windows and the window sizes follow the
-drafts' outcomes, never the clock, so greedy output is the same run to run for the same session history (the same requests in the same order). A
+together when all experts have one size; on a peer card the main card takes its share first. On one card with a pack of several
+sizes, one a layer, and no experts left on the SSD at the start, the layers of one size rank together and share their slots. At the default `adapt-every` a round
+there starts as soon as the last one has landed, takes one window when nothing has to be copied out, and `adapt-decay` is what is
+left of a count after three windows.
+Moving experts changes rounding, so a token's output depends on where the experts were when it ran. Rounds count windows and the window sizes follow the
+drafts' outcomes, never the clock, so greedy replay depends on both the [starting expert placement](diagnostics.md#timing-and-profiles)
+and the session history (the same requests in the same order). A
 different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in several
 slots still depend on when each arrives.
+[Frozen tier and reproducible mode](placement.md) compares the two flags that make runs repeatable, their limits and their cost.
 
 ## Settings
 
@@ -26,4 +33,4 @@ slots still depend on when each arrives.
 
 ## Cadence
 
-A long cadence is what hurts: the first round of a fresh engine and every topic change wait for it. Small rounds can win where the card is small, since each round moves fewer experts over the link. [basalt-probe](../probe.md) tries these values on your machine, small rounds included.
+A long cadence is what hurts: the first round of a fresh engine and every topic change wait for it. Small rounds can win where the card is small, since each round moves fewer experts over the link.

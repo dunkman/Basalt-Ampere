@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -54,7 +55,7 @@ struct Fixture {
     }
     Fixture(int fmt, int mode) {
         auto& st = state;
-        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
+        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_fp4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
         st.kv_k8v5 = fmt==5;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
@@ -550,12 +551,16 @@ int main() {
             f.fill(13);
             ConversationKv a,b,restored;
             cuda_check(cudaDeviceSynchronize());
+            auto beats = progress().beats.load();
             check(conversation_kv_save(a,f.state,f.g,upto,index,err),"save A");
+            check(!upto || progress().beats.load() > beats + 1,"save reports progress across KV buffers");
             check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"size estimate equals snapshot payload");
             f.fill(177);
             check(conversation_kv_save(b,f.state,f.g,upto,index,err),"save B");
             check(upto==0 || !equal(a,b),"fixture changes state");
+            beats = progress().beats.load();
             check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"restore A over B");
+            check(!upto || progress().beats.load() > beats + 1,"restore reports progress across KV buffers");
             cuda_check(cudaDeviceSynchronize());
             check(conversation_kv_save(restored,f.state,f.g,upto,index,err),"read back restored A");
             check(equal(a,restored),"A/B/A byte-exact K/V and indexer state");

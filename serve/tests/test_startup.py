@@ -3,8 +3,10 @@ tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -38,11 +40,13 @@ class Up(unittest.TestCase):
 
     def setUp(self):
         self.registry = Registry(self.names)
-        self.router = Router([], shared=Shared(None), registry=self.registry)
+        shared = Shared(None)
+        shared.build = {"version": "0.10.0", "commit": "2b6848c5cb"}
+        self.router = Router([], shared=shared, registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
-        self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -77,6 +81,7 @@ class Loading(Up):
         self.registry.failed(1, "no such flag")
         self.registry.finish()
         body = self.call("GET", "/v1/status")[1]
+        self.assertEqual(body["engine"], "0.10.0")
         self.assertEqual(body["startup"], {"state": "ready", "total": 2, "checked": 2,
                                             "failed": [{"model": "Beta", "error": "no such flag"}]})
         rows = {m["id"]: m["status"] for m in body["models"]}
@@ -89,6 +94,8 @@ class Loading(Up):
         self.assertEqual(r.getheader("Retry-After"), "5")
         frame = self.router.starting_frame()
         self.assertEqual(frame["startup"]["checked"], 0)
+        self.assertEqual(frame["build"], {"version": "0.10.0", "commit": "2b6848c5cb"})   # the top bar's, with no model yet
+        self.assertEqual(self.call("GET", "/openapi.json")[1]["info"]["version"], "0.10.0")
         self.assertEqual(len(frame["models"]), 2)
 
     def test_a_route_that_needs_a_model_answers_503_with_retry_after(self):
@@ -183,10 +190,27 @@ class RegistryRules(unittest.TestCase):
         self.assertEqual(svc.model_entry()["meta"]["n_ctx"], 262144)
         self.assertEqual(svc.model_entry()["context_length"], 262144)
 
-    def test_model_entry_names_the_effort_tiers_the_dialect_takes(self):
+    def test_model_entry_names_the_effort_tiers_the_template_takes(self):
         svc = service("A")
-        self.assertEqual(svc.model_entry()["reasoning"]["supported_efforts"],
-                         ["max", "xhigh", "high", "medium", "low", "none"])   # dialect_for(None) is the Qwen one
+        reasoning = svc.model_entry()["reasoning"]      # dialect_for(None) is the Qwen one
+        self.assertEqual(reasoning, {"supported_efforts": ["xhigh", "medium", "low", "none"], "default_effort": "xhigh"})
+        svc.reasoning_effort = "low"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
+        svc.reasoning_effort = "none"
+        self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "none")
+
+    def test_model_entry_names_the_kv_formats_the_engine_declared(self):
+        svc = service("A")
+        self.assertNotIn("kv", svc.model_entry())                  # a model that takes no --kv, or one without a plan, has none
+        svc.kv_formats = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
+        self.assertEqual(svc.model_entry()["kv"],
+                         {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]})
+        svc.kv_formats = {"supported": ["fp8", "fp16"], "default": "fp8", "experimental": []}
+        self.assertEqual(svc.model_entry()["kv"]["experimental"], [])
+
+    def test_a_model_not_checked_yet_lists_no_kv(self):
+        r = Registry([("A", "a", 524288), ("B", "b")])
+        self.assertNotIn("kv", r.placeholder(r.slots[0], 0))
 
     def test_model_entry_omits_an_unknown_context(self):
         svc = service("A")
@@ -220,9 +244,48 @@ class BackgroundChecks(unittest.TestCase):
             server.build_model(a, {"arch": "qwen4exp"}, None, False, set())
             out.assert_not_called()
 
+    def test_a_chat_template_file_replaces_the_pack_s(self):
+        custom = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}<|assistant|>"
+        cfg = {"tokenizer": {"chat_template.jinja": b"the pack's template"}, "arch": "qwen35moe", "model_name": "My model"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()):
+            path = Path(d) / "custom.jinja"
+            path.write_text(custom, encoding="utf-8")
+            a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                       gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0,
+                       chat_template_file=str(path))
+            svc = server.build_model(a, cfg, None, False, set())
+            self.assertEqual(svc.template.source, custom)
+            self.assertEqual(svc.template.render(MSGS), "<|user|>hi<|assistant|>")
+            # a model that renders its chat with its own encoder has no Jinja to replace
+            with self.assertRaisesRegex(server.ModelError, "mistral5 writes its chat with its own encoder"):
+                server.build_model(a, {**cfg, "arch": "mistral5"}, None, False, set())
+            # a template that does not compile, or a file that is not there, fails the start and names the file
+            path.write_text("{% for m in messages %}", encoding="utf-8")
+            with self.assertRaisesRegex(server.ModelError, r"custom\.jinja"):
+                server.build_model(a, cfg, None, False, set())
+            a.chat_template_file = str(Path(d) / "gone.jinja")
+            with self.assertRaisesRegex(server.ModelError, r"gone\.jinja"):
+                server.build_model(a, cfg, None, False, set())
+
+    def test_a_chat_template_file_without_the_pack_markers_stays_with_the_pack(self):
+        # a Hy4-flash pack names the tokens its model writes in its template; a file that writes them as literals
+        # renders with them and the reply is still read with the pack's own
+        pack = '{%- set HYTK = ":pack" -%}{{ messages | length }}'
+        cfg = {"tokenizer": {"chat_template.jinja": pack.encode()}, "arch": "hy4flash", "model_name": "My model"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()):
+            path = Path(d) / "custom.jinja"
+            path.write_text("{% for m in messages %}<|x|>{{ m.content }}{% endfor %}", encoding="utf-8")
+            a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                       gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0,
+                       chat_template_file=str(path))
+            svc = server.build_model(a, cfg, None, False, set())
+            self.assertEqual(svc.template.source, "{% for m in messages %}<|x|>{{ m.content }}{% endfor %}")
+            self.assertEqual(svc.dialect.tags.suffix, ":pack")
+
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
-                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)
+                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False,
+                    chat_template_file=None)
         return mock.Mock(**{**base, **kw})
 
     def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):
@@ -240,6 +303,18 @@ class BackgroundChecks(unittest.TestCase):
     def test_a_pack_without_its_tokenizer_fails_at_the_start(self):
         cfg = {"tokenizer": {"vocab.json": b"{}"}, "items": [], "start_lines": []}
         with self.assertRaisesRegex(server.ModelError, "tokenizer missing: merges.txt, token_type.json"):
+            server.build_model(self.a(), cfg, None, False, set())
+
+    def test_a_python_without_regex_fails_at_the_start(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"regex": None}), self.assertRaisesRegex(server.ModelError, "package regex"):
+            sys.modules.pop("tokenizer", None)
+            server.build_model(self.a(), cfg, None, False, set())
+
+    def test_a_tree_without_tools_tokenizer_names_the_file_not_a_package(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"tokenizer": None}), \
+                self.assertRaisesRegex(server.ModelError, r"tools[/\\]tokenizer\.py is missing"):
             server.build_model(self.a(), cfg, None, False, set())
 
     def test_no_model_plan_without_an_engine_to_ask(self):
@@ -293,21 +368,77 @@ class Probes(unittest.TestCase):
             conf.write_text(json.dumps({"version": 2, "engine": {"kv": "int8", "spec": 3}, "models": [
                 {"model": "a.basalt", "alias": "A"}, {"model": "a.basalt", "alias": "A2"}, {"model": "b.basalt", "alias": "B"}]}))
             calls, lock = [], threading.Lock()
+            pair = threading.Barrier(2, timeout=30)       # a probe waits for another one to be under way: one at a time cannot pass
 
             def refused(path, group):
                 with lock:
                     calls.append((Path(path).name, tuple(group)))
-                time.sleep(0.05)
+                pair.wait()
                 return group[0] == "--spec" and path.endswith("b.basalt")
-            started = time.monotonic()
-            out = config.model_settings(config.build_parser(), ["--config", str(conf)], refused)
-            elapsed = time.monotonic() - started
+            with mock.patch("os.cpu_count", return_value=4):
+                out = config.model_settings(config.build_parser(), ["--config", str(conf)], refused)
         self.assertEqual(sorted(calls), sorted({("a.basalt", ("--kv", "int8")), ("a.basalt", ("--spec", "3")),
                                                 ("b.basalt", ("--kv", "int8")), ("b.basalt", ("--spec", "3"))}))
-        self.assertLess(elapsed, 0.19)
         self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
         self.assertEqual(out[2][2], ["--kv", "int8"])
         self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])
+
+
+class GpuPlanStartup(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.pack = root / "model.basalt"
+        self.pack.touch()
+        self.out = self.enterContext(mock.patch.object(sys, "stdout", new_callable=io.StringIO))
+        self.err = self.enterContext(mock.patch.object(sys, "stderr", new_callable=io.StringIO))
+        self.enterContext(mock.patch.object(server, "serve", side_effect=AssertionError("opened the API")))
+        self.argv = ["server", "--engine-bin", "engine", "--host", "127.0.0.1", "--port", "0"]
+
+    def test_explicit_plan_prints_native_json_with_serving_options(self):
+        plan = {"error": "", "memory": {"verdict": "fits"}}
+        args = [*self.argv, "--model", str(self.pack), "--vision", "dynamic", "--kv", "int8", "--max-context", "196608",
+                "--ple-io", "ram", "--gpu", "1,0", "--gpu-mode", "peer", "--gpu-share", "3,1", "--gpu-plan"]
+        done = subprocess.CompletedProcess([], 0, json.dumps(plan) + "\n", "")
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done) as run:
+            self.assertEqual(server.main(), 0)
+        self.assertEqual(self.out.getvalue().splitlines(), [json.dumps(plan)])
+        self.assertEqual(self.err.getvalue(), "")
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ["engine", "--model", str(self.pack), "--serve", "--kv", "int8", "--max-context", "196608",
+                          "--ple-io", "ram", "--vision", "--gpu-plan", "--gpu", "1,0", "--gpu-mode", "peer",
+                          "--gpu-share", "3,1"])
+
+    def test_planner_error_has_no_startup_or_model_load_message(self):
+        done = subprocess.CompletedProcess([], 2, '{"error":"gpu: no GPU is visible"}\n', "")
+        args = [*self.argv, "--model", str(self.pack), "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run", return_value=done):
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertEqual(self.err.getvalue(), "[server] error: gpu: no GPU is visible\n")
+
+    def test_dry_runs_are_not_forwarded_from_model_settings(self):
+        config_path = self.pack.with_name("settings.json")
+        config_path.write_text(json.dumps({"version": 2, "models": [{"model": self.pack.name, "gpu-plan": True}]}),
+                               encoding="utf-8")
+        with mock.patch.object(sys, "argv", [*self.argv, "--config", str(config_path)]), \
+             mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--gpu-plan is a command-line dry run for one explicit model", self.err.getvalue())
+        run.assert_not_called()
+
+    def test_dry_run_refuses_pool_placement_without_running_the_engine(self):
+        args = [*self.argv, "--model", str(self.pack), "--gpu", "1,0", "--gpu-mode", "pool", "--gpu-plan"]
+        with mock.patch.object(sys, "argv", args), mock.patch("serve.engine.vision.subprocess.run") as run:
+            with self.assertRaises(SystemExit) as exc:
+                server.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("without --config, --mock-engine or --gpu-mode pool", self.err.getvalue())
+        run.assert_not_called()
 
 
 class ListFlags(unittest.TestCase):
@@ -325,6 +456,18 @@ class ListFlags(unittest.TestCase):
             with self.run_engine(out, code), self.assertRaisesRegex(ValueError, "does not list its flags"):
                 config.engine_flags_of("/e/basalt")
         self.assertIsNone(config.engine_flags_of("/no/such/engine"))
+
+    def test_the_build_is_what_the_engine_version_prints(self):
+        for out, want in (("v0.10.0 (2b6848c5cb)\n", {"version": "0.10.0", "commit": "2b6848c5cb"}),
+                          ("v0.10.0 (2b6848c5cb-dirty)\n", {"version": "0.10.0", "commit": "2b6848c5cb-dirty"}),
+                          ("v0.10.0\n", {"version": "0.10.0", "commit": None}),      # built outside a git checkout
+                          ("basalt\n", None), ("", None)):
+            with self.run_engine(out) as run:
+                self.assertEqual(config.engine_build_of("/e/basalt"), want, out)
+        self.assertEqual(run.call_args.args[0], ["/e/basalt", "--version"])
+        with self.run_engine("v0.10.0 (2b6848c5cb)\n", code=2):
+            self.assertIsNone(config.engine_build_of("/e/basalt"))
+        self.assertIsNone(config.engine_build_of("/no/such/engine"))
 
     def test_the_built_engine_lists_the_flags_its_parser_takes(self):
         binary = Path(__file__).resolve().parents[2] / "bin/basalt"

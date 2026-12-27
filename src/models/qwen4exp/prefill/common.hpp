@@ -2,6 +2,8 @@
 
 #include <initializer_list>
 
+#include "tap.hpp"
+
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
@@ -26,6 +28,12 @@ struct Dims {
 inline Dims g_dims{basalt::models::qwen4exp::kFlash};
 inline void sync_dims(const core::ModelGeometry& g) {
     g_dims = Dims(basalt::models::qwen4exp::active_shape());
+    if (g.ssm_v_heads > 0) {
+        g_dims.HV = g.ssm_v_heads;
+        g_dims.C = g.ssm_conv_channels;
+        g_dims.ZV = g.ssm_value_dim;
+    }
+    if (g.n_head > 0) g_dims.NH = g.n_head;
     g_dims.FF = g.n_ff;               // the experts' width (a dense model's gated MLP is read from SFF)
     g_dims.SFF = g.ffn_width();
     g_dims.K = g.n_expert_used;       // experts the router picks per token (0: a dense model)
@@ -87,13 +95,15 @@ struct DenseOut {
     void* Y;   ///< FP32, or BF16 with Epilogue::StoreBF16
     int64_t ldy = 0;
 };
-/// The products of one FP16 X against dense projections of one input width, in the one form the pack holds them
+/// The products of one X against dense projections of one input width, in the form the pack holds each of them
 /// (`native`: ModelGeometry::native_dense, set at load from the pack's sections).  int8 copies (WeightRef::i8, the
 /// dense_i8 section): X rounded once and one launch (X null: the bound plane already holds it).  Native GGUF blocks
-/// (Q6_K, Q8_0): each weight dequantized to FP16 against X.  False (nothing run, err set) when a weight lacks that form.
+/// (Q6_K, Q8_0): each weight dequantized to FP16 against X.  A resident BF16 matrix (a pack that keeps a projection
+/// there): the BF16 product of `X_bf16`; X and X_bf16 are the same rows' FP16 and BF16 images.  False (nothing run,
+/// err set) when a weight has none of those forms or a BF16 matrix has no `X_bf16`.
 bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
-                std::initializer_list<DenseOut> outs, std::string& err,
-                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
+                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi,
+                const uint16_t* X_bf16);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
 extern double g_pinned_share;

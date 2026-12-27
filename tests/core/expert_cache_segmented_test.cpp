@@ -7,8 +7,10 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -23,6 +25,18 @@ size_t free_vram() {
     return f;
 }
 
+// Drivers that charge allocations against a system commit limit may retire released virtual memory asynchronously.
+size_t wait_for_freed(size_t before, size_t want, size_t tol) {
+    size_t best = 0;
+    for (int i = 0; i <= 160; ++i) {
+        const size_t cur = free_vram();
+        const size_t freed = cur > before ? cur - before : 0;
+        if (freed > best) best = freed;
+        if (freed + tol >= want) return freed;
+        if (i < 160) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return best;
+}
 // slot i holds the byte (i * 7 + 1) everywhere
 bool fill(basalt::core::ExpertCache& c, int64_t from, int64_t to, int64_t blob) {
     std::vector<uint8_t> b((size_t) blob);
@@ -69,14 +83,19 @@ int main() {
         if (!c.segmented() || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob) return fail("open sizes");
         uint8_t* const first = c.device_slot(0);
         if (!fill(c, 0, kSlots, kBlob)) return fail("fill");
+        // admission follows the mapped prefix too: slots 32..39 sit in the tail the shrink below takes
+        for (int64_t e = 0; e < 40; ++e)
+            if (c.admit(0, e) != (int32_t) e) return fail("admit before the shrink");
         const size_t before = free_vram();
         // keep 30 MiB: rounded up to whole 8 MiB segments = 32 MiB = 32 slots
         if (!c.shrink(30ll << 20, err)) return fail("shrink", err);
         if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)
             return fail("shrunk sizes");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
-        const size_t freed = free_vram() - before;
-        if (freed + (8u << 20) < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (WDDM rounds a little)
+        const bool shared_commit = basalt::core::current_device_unified_memory() && basalt::platform::available_commit().has_value();
+        const size_t tol = shared_commit ? (24u << 20) : (8u << 20);
+        const size_t freed = wait_for_freed(before, (size_t) (64ll << 20), tol);
+        if (freed + tol < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (plus system commit jitter if polled)
             std::fprintf(stderr, "freed %zu bytes\n", freed);
             return fail("VRAM not given back");
         }
@@ -84,6 +103,11 @@ int main() {
         // the live bound: the shrunk tail's slots reject instead of handing an unmapped address to the caller
         if (c.device_slot(31) == nullptr || c.device_slot(32) != nullptr || c.device_slot(95) != nullptr)
             return fail("live bound after the shrink");
+        // the residency table follows it: a tail slot is a miss, and no new expert is admitted there
+        if (c.slot_of(0, 31) != 31 || c.slot_of(0, 32) != basalt::core::kNotResident ||
+            c.slot_of(0, 39) != basalt::core::kNotResident)
+            return fail("residency after the shrink");
+        if (c.admit(0, 40) != basalt::core::kNotResident) return fail("admission into the shrunk tail");
         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
         if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
         if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)
@@ -114,6 +138,27 @@ int main() {
         if (c.device_slot((int32_t) c.slots()) != nullptr) return fail("live bound after the tail shrink");
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
+    }
+    // admission stops at the live count, not the full count: after a shrink the tail is a miss until a grow
+    {
+        basalt::core::ExpertCache c;
+        std::string err;
+        c.set_segment_bytes(kSeg);
+        if (!c.open(16, 1, 16, kBlob, err)) return fail("admit open", err);
+        for (int64_t e = 0; e < 8; ++e)
+            if (c.admit(0, e) != (int32_t) e) return fail("admit before the tail shrink");
+        if (!c.shrink(8ll << 20, err) || c.slots() != 8) return fail("admit shrink", err);
+        if (c.admit(0, 8) != basalt::core::kNotResident) return fail("admit at the live count");
+        if (!c.grow(c.full_bytes(), err) || c.slots() != 16) return fail("admit grow", err);
+        if (c.admit(0, 8) != 8) return fail("admit after the grow");
+        // a refill after the grow names its expert again: the lookup hits, and the count follows
+        if (c.slot_of(0, 5) != 5 || c.slot_of(0, 9) != basalt::core::kNotResident) return fail("residency before restore");
+        if (!c.shrink(8ll << 20, err) || c.slot_of(0, 8) != basalt::core::kNotResident) return fail("restore shrink", err);
+        if (c.restore(0, 8, 8)) return fail("restore into the shrunk tail");
+        if (!c.grow(c.full_bytes(), err)) return fail("restore grow", err);
+        if (!c.restore(0, 8, 8) || c.slot_of(0, 8) != 8) return fail("restore after the grow");
+        if (c.restore(0, 16, 9) || c.restore(1, 0, 9)) return fail("restore out of range");
+        c.close();
     }
     // the default (no segment size): one allocation, shrink refused
     basalt::core::ExpertCache d;

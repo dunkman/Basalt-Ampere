@@ -3,10 +3,13 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
@@ -138,6 +141,8 @@ void test_native_variable_layout() {
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
 
+    const int32_t advised[] = {0, 1, 2};
+    source.advise_cpu(0, advised, 3);
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
     err.clear();
@@ -145,6 +150,7 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.advise_cpu(1, advised, 3);
     source.close();
 }
 
@@ -221,6 +227,9 @@ void test_v8_mixed_layout() {
 
 void test_complement_plan() {
     using namespace basalt::core::detail;
+    require(in_pinned_prefix(32, 32, 64), "last fully registered blob should be pinned");
+    require(!in_pinned_prefix(32, 33, 64), "a blob crossing the pin boundary must be staged");
+    require(!in_pinned_prefix(64, 1, 64) && !in_pinned_prefix(UINT64_MAX, 2, 64), "invalid pinned range");
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
@@ -285,6 +294,30 @@ void test_resident_lend_region() {
     require(budget_lend_room(experts + places - 1, experts + places) == 0, "a budget one short of the places kept it");
     require(budget_lend_room(experts + places, experts + places) == experts + places, "a budget holding both must keep it");
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
+    // the page-locked roof: 45% of total RAM caps the room; the lend region stays under it, or shrinks to fit
+    require(pinned_arena_roof(100, 100, 42) == 3 && pinned_arena_roof(2, 100, 42) == 2,
+            "top-up shares the complement roof and respects available room");
+    require(pinned_arena_roof(100, 100, 45) == 0 && pinned_arena_roof(100, 100, 60) == 0,
+            "a full or oversized complement cannot grow");
+    require(pinned_arena_roof(100, 0) == 100, "no total RAM reading: the room stands");
+    require(pinned_arena_roof(100, 64) == 28 && pinned_arena_roof(20, 64) == 20, "the roof is 45% of total, or the room if lower");
+    {
+        const uint64_t roof = pinned_arena_roof(100000, 64 * 100);   // 2880
+        const uint64_t cx = 570, sp = 60;                          // complement and swap places
+        require(roof == 2880, "roof value");
+        require(budget_lend_room(roof, cx + sp) == roof, "a complement under the roof kept no lend region");
+        const std::vector<uint64_t> lent(100, 20);                 // a lend region of 2000
+        bool fit2 = false;
+        const int64_t keep = choose_resident_room(lent, cx, roof, 0, sp, fit2);
+        require(fit2 && keep == 0, "a lend region that fits the roof beside the places must be kept whole");
+        const int64_t shrunk = choose_resident_room(lent, cx, 1500, 0, sp, fit2);   // roof 1500: 870 left for slots
+        require(fit2 && shrunk == 100 - 43, "a lend region past the roof must shrink to what the roof holds");
+        require(budget_lend_room(500, cx + sp) == 0, "a complement past the roof keeps no lend region");
+        require(complement_lend_room(true, false, roof, cx + sp) == roof, "a single card under the roof must keep the lend region");
+        require(complement_lend_room(true, true, roof, cx + sp) == 0, "a peer start's derived roof kept a lend region");
+        require(complement_lend_room(false, true, roof, cx + sp) == roof, "an explicit budget must not change on a peer start");
+        require(complement_lend_room(true, false, 500, cx + sp) == 0, "a single card past the roof keeps no lend region");
+    }
 }
 
 // A 62 GiB machine with swap, one card, a third of the experts left in the file: the tier leaves the OS
@@ -541,13 +574,17 @@ void test_host_memory() {
         return host_available_memory(m, mi, cg, root);
     };
     // no cgroup line at all: MemAvailable alone
-    require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "no cgroup: MemAvailable alone");
+    require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull &&
+                m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == ~0ull,
+            "no cgroup: MemAvailable alone");
     // v2, a 48 GiB limit with 16 GiB charged, 4 GiB of it clean cache
     put("fs/cgroup.controllers", "memory\n");
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");
     put("fs/box/memory.current", std::to_string(16 * GiB) + "\n");
     put("fs/box/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
-    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB, "v2 limit");
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB &&
+                m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == m.available,
+            "v2 limit");
     put("fs/box/memory.max", "max\n");
     require(probe("0::/box\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 max");
     put("fs/box/memory.max", "48G\n");
@@ -588,11 +625,23 @@ void test_host_memory() {
     require(!probe("0::/box\n") && m.free == 90 * GiB && m.cma_free == 13 * GiB,
             "a malformed cgroup file keeps the meminfo figures");
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");   // the v2 group above, its limit back
-    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available,
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available &&
+                m.host_available == 100 * GiB && m.host_pinnable == 87 * GiB && m.cgroup_available == m.available,
             "a cgroup room below the pinnable RAM caps it");
     put("fs/box/memory.max", std::to_string(112 * GiB) + "\n");   // a room between the pinnable and available RAM
-    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB,
+    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB &&
+                m.host_pinnable == 87 * GiB && m.cgroup_available == m.available,
             "a cgroup room above the pinnable RAM keeps CmaFree out");
+    // cgroup v2 ceiling with a large host reserve: MemAvailable 115 GiB, memory.max 72 GiB, memory.current 0.5 GiB
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 120586240 kB\n");
+    put("fs/box/memory.max", std::to_string(72 * GiB) + "\n");
+    put("fs/box/memory.current", std::to_string(GiB / 2) + "\n");
+    put("fs/box/memory.stat", "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+    require(probe("0::/box\n") && m.available == 72 * GiB - GiB / 2 && m.host_available == 115 * GiB &&
+                m.host_pinnable == 115 * GiB && m.cgroup_available == 72 * GiB - GiB / 2 &&
+                ram_usable(m, 32 * GiB, true) == 70 * GiB - GiB / 2 &&
+                effective_ram_reserve(m, 32 * GiB, true) == 2 * GiB,
+            "v2 cgroup reserve applies against host RAM rather than cgroup ceiling");
     put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaTotal: 20971520 kB\nCmaFree: 2097152 kB\n");
     require(probe("") && m.available == 100 * GiB && m.pinnable == 80 * GiB,
             "the cache in CMA pageblocks counted as pinnable");
@@ -699,6 +748,196 @@ void test_host_memory_namespaced() {
     }
 }
 
+void test_arena_v8_mixed_layout() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 2;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t40 = kStqPairTypeBase + (40 - 24) / 2;
+    const int t32 = kStqPairTypeBase + (32 - 24) / 2;
+    const int t24 = kStqPairTypeBase + (24 - 24) / 2;
+    NativeFmt f40, f32_24, f24;
+    std::string err;
+    require(native_fmt(t40, t40, embedding, feed_forward, f40, err) &&
+                native_fmt(t32, t24, embedding, feed_forward, f32_24, err) &&
+                native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for ArenaExpertSource v8 test: " + err);
+    require(f40.bytes > f32_24.bytes && f32_24.bytes > f24.bytes, "PAIR1 mixed sizes not strictly ordered");
+
+    const uint64_t l0_bytes = (uint64_t) f40.bytes + f32_24.bytes + f24.bytes;
+    const uint64_t l1_bytes = (uint64_t) f24.bytes + f40.bytes + f24.bytes;
+    const uint64_t total = l0_bytes + l1_bytes;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t40 << ' ' << t40 << " 0 " << f40.bytes << ' ' << t40 << '\n';
+    os << "e 0 0 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 0 1 " << t32 << ' ' << t24 << ' ' << t32 << ' ' << f32_24.bytes << '\n';
+    os << "e 0 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    os << "1 " << t40 << ' ' << t40 << ' ' << l0_bytes << ' ' << f40.bytes << ' ' << t40 << '\n';
+    os << "e 1 0 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    os << "e 1 1 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 1 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward),
+            "could not load synthetic v8 layout for ArenaExpertSource: " + err);
+    const ExpertLayout& lay = expert_layout();
+
+    std::vector<std::pair<uint64_t, char>> markers;
+    const char head_marks[6] = {'A', 'B', 'C', 'D', 'E', 'F'};
+    const char tail_marks[6] = {'a', 'b', 'c', 'd', 'e', 'f'};
+    for (int64_t l = 0; l < layers; ++l) {
+        for (int64_t e = 0; e < experts; ++e) {
+            const uint64_t off = lay.blob_offset(l, e);
+            const uint64_t sz = lay.blob_size(l, e);
+            markers.emplace_back(off, head_marks[l * experts + e]);
+            markers.emplace_back(off + sz - 1, tail_marks[l * experts + e]);
+        }
+    }
+    create_experts(dir.path, total, markers);
+
+    ExpertFiles files;
+    files.experts = FileRange((dir.path / "experts.bin").string());
+    ArenaExpertSource arena;
+    require(arena.open(files, layers, experts, 2, err), "ArenaExpertSource::open failed on v8 mixed layout: " + err);
+    require(arena.mapped() && arena.blobs() == layers * experts, "ArenaExpertSource v8 state mismatch");
+    for (int64_t l = 0; l < layers; ++l) {
+        for (int64_t e = 0; e < experts; ++e) {
+            const uint8_t* p = arena.blob(l, e);
+            const uint64_t sz = lay.blob_size(l, e);
+            require(p != nullptr && p == arena.resident_blob(l, e), "ArenaExpertSource v8 blob pointer mismatch");
+            require((char) p[0] == head_marks[l * experts + e] &&
+                        (char) p[sz - 1] == tail_marks[l * experts + e],
+                    "ArenaExpertSource v8 blob marker mismatch (layer overlap or truncation)");
+        }
+    }
+    arena.close();
+    if (!basalt::platform::arena_source_version(files.experts.path).empty()) {
+        const auto backing = (dir.path / "reuse.arena").string();
+        require(arena.open(files, layers, experts, 2, err, backing), "first fill: " + err);
+        require(arena.blob(0, 0)[131072] == 0, "expected unmarked byte");
+        arena.close();
+        require(arena.open(files, layers, experts, 2, err, backing), "reuse: " + err);
+        require(arena.load_gib_per_second() == 0, "a matching arena should skip loading");
+        arena.close();
+        fs::rename(dir.path / "experts.bin", dir.path / "previous.bin");
+        markers.emplace_back(131072, 'Z');   // outside all three sampled regions
+        create_experts(dir.path, total, markers);
+        require(!arena.open(files, layers, experts, 2, err, backing) &&
+                    err.find("shared arena source changed") != std::string::npos,
+                "refuse stale expert bytes after a same-size pack replacement");
+    }
+}
+
+void test_v8_spare_best_fit() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 1;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t40 = kStqPairTypeBase + (40 - 24) / 2;
+    const int t32 = kStqPairTypeBase + (32 - 24) / 2;
+    const int t24 = kStqPairTypeBase + (24 - 24) / 2;
+    NativeFmt f40, f32_24, f24;
+    std::string err;
+    require(native_fmt(t40, t40, embedding, feed_forward, f40, err) &&
+                native_fmt(t32, t24, embedding, feed_forward, f32_24, err) &&
+                native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for v8 spare test: " + err);
+    require(f40.bytes > f32_24.bytes && f32_24.bytes > f24.bytes, "PAIR1 sizes not ordered");
+
+    const uint64_t total = (uint64_t) f40.bytes + f32_24.bytes + f24.bytes;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t40 << ' ' << t40 << " 0 " << f40.bytes << ' ' << t40 << '\n';
+    os << "e 0 0 " << t40 << ' ' << t40 << ' ' << t40 << ' ' << f40.bytes << '\n';
+    os << "e 0 1 " << t32 << ' ' << t24 << ' ' << t32 << ' ' << f32_24.bytes << '\n';
+    os << "e 0 2 " << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward),
+            "could not load synthetic v8 layout for spare test: " + err);
+
+    create_experts(dir.path, total, {{0, 'L'}, {f40.bytes, 'M'}, {f40.bytes + f32_24.bytes, 'S'}});
+
+    FileExpertSource src;
+    require(src.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "FileExpertSource::open failed: " + err);
+    ExpertCache cache;
+    require(cache.open(1, layers, experts, (int64_t) f40.bytes, err), "ExpertCache::open failed: " + err);
+    const int32_t sl = cache.admit(0, 0);
+    require(sl == 0 && cache.fill_slot(sl, src.blob(0, 0), nullptr, err, (int64_t) f40.bytes),
+            "ExpertCache::fill_slot failed: " + err);
+    src.set_spares(1);   // allocates at least 8 max-sized (f40) spare places
+    require(src.pin_cache_complement(cache, err, /*pin=*/false, /*additional_gpu_pairs=*/{},
+                                     /*lend_from_slot=*/-1, /*headroom_bytes=*/0),
+            "pin_cache_complement failed: " + err);
+    require(!src.has_resident(0, 0) && src.has_resident(0, 1) && src.has_resident(0, 2),
+            "unexpected initial v8 complement residency");
+    const int64_t init_spares = src.spares_free();
+    require(init_spares >= 1, "expected at least 1 initial spare place");
+
+    // Drain all initial large (f40) spares except one so the remaining pool has exactly one f40 place.
+    std::vector<uint64_t> drained;
+    while (src.spares_free() > 1) {
+        uint64_t off_d = 0;
+        require(src.spare_take(0, off_d, 0) != nullptr, "draining initial large spares failed");
+        drained.push_back(off_d);
+    }
+
+    // Releasing small expert 2 adds a small (f24) free place beside the single large (f40) spare.
+    require(src.spare_release(0, 2), "spare_release(0, 2) failed");
+    require(src.spares_free() == 2, "expected 2 free places after release");
+
+    // Taking for small expert 2 must pick the small f24 place (best-fit), leaving the large f40 place free.
+    uint64_t off_small = 0, off_large = 0;
+    uint8_t* p_small = src.spare_take(0, off_small, 2);
+    require(p_small != nullptr, "spare_take for small expert failed");
+    require(!src.spare_pinned(0, off_small, 2), "pageable spare reported as pinned");
+    require(!src.spare_pinned(-1, off_small, 2), "invalid layer reported as pinned");
+    uint8_t* p_large = src.spare_take(0, off_large, 0);
+    require(p_large != nullptr && off_large != off_small,
+            "spare_take for large expert failed (small take consumed the large spare)");
+
+    // Return the small place, then land small expert 2 into the LARGE place and release it:
+    // its true f40 capacity must be preserved (never shrunk to f24).
+    src.spare_return(0, off_small);
+    require(src.spare_land(0, 2, off_large), "spare_land small into large failed");
+    require(src.spare_release(0, 2), "spare_release after landing small into large failed");
+
+    uint64_t off_large2 = 0;
+    require(src.spare_take(0, off_large2, 0) != nullptr && off_large2 == off_large,
+            "large spare capacity shrank after holding a smaller v8 expert");
+
+    // With only the small f24 place left, taking for large expert 0 must fail cleanly (no overflow).
+    uint64_t off_fail = 0;
+    require(src.spare_take(0, off_fail, 0) == nullptr, "oversized take accepted a smaller v8 place");
+    src.spare_return(0, off_large2);
+    for (uint64_t off_d : drained) src.spare_return(0, off_d);
+    src.close();
+    cache.close();
+}
+
+
+#include "file_expert_source_shared_test.inc"
+
 }  // namespace
 
 int main() {
@@ -716,6 +955,9 @@ int main() {
         test_host_memory_namespaced();
         test_native_variable_layout();
         test_v8_mixed_layout();
+        test_arena_v8_mixed_layout();
+        test_v8_spare_best_fit();
+        test_shared_complement_pool();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

@@ -1,8 +1,10 @@
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "../serve/admission.hpp"   // kSplitMinChunk
 #include "context.hpp"
 
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -24,6 +26,7 @@ int split_plan(Context& context) {
     // card of gpu, each earlier card the block before it.  Probed before the RAM copy, so the probes' buffers come and go
     // while the RAM is still free.
     std::vector<std::unique_ptr<PromptStage>> pstages;
+    std::string off_arch;   // an older tier card's reason, held while `off` points into it
     if (split_want) {
         const char* off = o.peer_exclusive ? "the tier's experts have no RAM copy (--peer-exclusive)"
                         : !o.resident_cpu_experts ? "no RAM copy of the experts" : nullptr;
@@ -32,6 +35,19 @@ int split_plan(Context& context) {
             auto st = std::make_unique<PromptStage>();
             st->dev = o.peer_devices[j];
             st->tier_at = j;
+            // the prompt path's kernels are compiled for this build's own architecture only (kv_stream.cu and the
+            // rest of the prefill stack are not in the peer sources of cmake/core_libs.cmake): -DPEER_ADA=ON and
+            // -DPEER_AMPERE=ON widen the expert kernels, not these. An older tier card takes the experts and no
+            // prompt layers, or its first chunk dies on "no kernel image is available for execution on the device".
+            int ccx = 0, ccy = 0;
+            if (cudaDeviceGetAttribute(&ccx, cudaDevAttrComputeCapabilityMajor, st->dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&ccy, cudaDevAttrComputeCapabilityMinor, st->dev) == cudaSuccess &&
+                !basalt::core::cuda_cc_is_ours(ccx, ccy)) {
+                off_arch = "CUDA" + std::to_string(st->dev) + " is sm_" + std::to_string(ccx) + std::to_string(ccy) +
+                           ", and the prompt path runs on " + basalt::core::cuda_cc_name() + " only";
+                off = off_arch.c_str();
+                break;
+            }
             const basalt::core::OnDevice on(st->dev);
             st->link_gbps = link_gbps(o.reproducible);
             if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
@@ -171,8 +187,9 @@ int prompt_split(Context& context) {
             sp0.why = why;
             return sp0;
         }
-        if (schunk < 4096) {
-            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the 4096 minimum", (long long) schunk);
+        if (schunk < serve_loans::kSplitMinChunk) {
+            std::snprintf(why, sizeof why, "chunks of %lld tokens, below the %lld minimum", (long long) schunk,
+                          (long long) serve_loans::kSplitMinChunk);
             sp0.why = why;
             return sp0;
         }
@@ -327,7 +344,7 @@ int prompt_split(Context& context) {
             basalt::core::NativeDense::set_layer_range(-1, -1);
             if (ok && fp8 > 0) {
                 uint8_t* const fp8_at = (uint8_t*) (((uintptr_t) (w_at + st.image_bytes - fp8) + 255) & ~(uintptr_t) 255);
-                ok = basalt::core::hc_fp8_place(st.wt, st.lo, st.hi, fp8_at, images[j], err);
+                ok = basalt::core::hc_fp8_place(st.wt, st.lo, st.hi, fp8_at, images[j], err, st.image + (fp8_at - w_at), &stage_after);
             }
         }
         if (ok) {
@@ -362,6 +379,9 @@ int prompt_split(Context& context) {
     if (split_stages == 0) peers.peer_drop_stages();   // the start line shows no prompt layers
     // ---- the start's one pass: every byte the phases queued lands, then what needs them landed runs
     if (!basalt::core::place_start(*context.loader, *context.reads, err)) return fatal_start_error("reading the model: " + err);
+    // a pool attacher's shared n-gram table was mapped at open but its owner's bytes are awaited only
+    // now, after this replica's own pass: nothing above read them, and nothing below may yet
+    if (context.ple_table && !context.ple_table->await_ready(err)) return fatal_start_error(err);
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
