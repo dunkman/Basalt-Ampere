@@ -34,6 +34,7 @@ enum class Conv : uint8_t {
     Bf16ToF32,   ///< bf16 -> f32, exact
     Bf16ToQ8_0,  ///< bf16 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_bf16_q8_0
     Bf16ToQ4_0,  ///< bf16 -> ggml's block_q4_0 (18 bytes per 32 elements), rounded as quantize_bf16_q4_0
+    Q8_0ToBf16,  ///< ggml's block_q8_0 -> bf16 (64 bytes per 32 elements), rounded to nearest even (q8_bf16.hpp)
 };
 
 /// The bytes a converted range of `in` file bytes takes at its destination.
@@ -103,6 +104,10 @@ public:
     /// nothing; the bytes sum to counted().
     std::vector<std::pair<std::string, uint64_t>> counted_by_target(int main_card) const;
 
+    /// The RAM the expert tiers of this start have planned into pinned memory: each tier adds its estimate when it
+    /// plans, the split's tiers one after another, so the sum is what the load will commit against one machine's RAM.
+    uint64_t planned_ram_bytes = 0;
+
 private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
@@ -119,6 +124,8 @@ public:
     /// it sizes anything from the free memory, so what the streams take on a card is not the caches'.  -1: the calling
     /// thread's current device.
     bool prepare(const std::vector<int>& devices, std::string& err);
+    /// Pre-allocates the default pinned file-read staging buffers before model planning consumes pinned-memory headroom.
+    bool preallocate_staging(std::string& err);
     Loader(const Loader&) = delete;
     Loader& operator=(const Loader&) = delete;
 
@@ -130,11 +137,29 @@ public:
     /// Whether every byte read so far came around the file cache (a file that would not open that way, or a read that
     /// fell back, says no).
     bool unbuffered() const;
+    /// Whether the loader's live staging buffers are page-locked (false when unallocated or after falling back).
+    bool staging_pinned() const;
+    /// Fault injection for tests: fail pinned staging allocations (`cudaHostAlloc`) to exercise pageable fallback.
+    void set_fail_pinned_staging(bool fail);
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+/// Minimum range and free-RAM margin required before a load uses and retains the OS page cache.
+inline constexpr uint64_t kPageCacheMinBytes = 1ull << 30;
+inline constexpr uint64_t kPageCacheMarginBytes = 32ull << 30;
+
+/// Pure headroom predicate: true when `file_bytes` is at least kPageCacheMinBytes and both `available_bytes` and
+/// `cgroup_limit_bytes` cover `file_bytes + extra_host_bytes + kPageCacheMarginBytes` without overflow.
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
+                     uint64_t available_bytes, uint64_t cgroup_limit_bytes);
+
+/// Live host-memory check using `platform::host_available_memory()`: the file pages against the free RAM alone, since
+/// they take no commit charge. Optionally writes that free RAM to `available_bytes_out`.
+bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes = 0,
+                            uint64_t* available_bytes_out = nullptr);
 
 /// The one pass of a start: announces the bytes `plan` counts as the start's total and each destination's share of it,
 /// then places them with `loader`, whose staging is freed after it (a start that serves keeps its loader, not its pinned

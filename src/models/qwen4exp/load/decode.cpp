@@ -171,11 +171,22 @@ int decode(Context& context) {
                     swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
                 }
             }
+            {
+                const auto& lay_sw = basalt::kernels::cpu::expert_layout();
+                const uint64_t* soff = xcache.slot_offsets();
+                swaps.erase(std::remove_if(swaps.begin(), swaps.end(), [&](const Swap& s) {
+                    if (!lay_sw.has_per_expert(s.layer) || soff == nullptr) return false;
+                    const int32_t sl = host_res[(size_t) s.layer * g.n_expert + s.out];
+                    if (sl < 0) return true;
+                    const uint64_t cap = (sl + 1 < xcache.full_slots() ? soff[sl + 1] : (uint64_t) xcache.full_bytes()) - soff[sl];
+                    return lay_sw.blob_size(s.layer, s.in) > cap;
+                }), swaps.end());
+            }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
-            const auto copy_back = [&](int32_t layer, int32_t slot, uint8_t* dst) -> bool {
-                return cudaMemcpyAsync(dst, xcache.device_slot(slot),
-                                       (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+            const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
+                const size_t nbytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
+                return cudaMemcpyAsync(dst, xcache.device_slot(slot), nbytes,
                                        cudaMemcpyDeviceToHost, adapt_stream) == cudaSuccess;
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, copy_back,
@@ -189,7 +200,7 @@ int decode(Context& context) {
                 const uint8_t* b = srcp->blob(s.layer, s.in);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
                 if (slot < 0 || b == nullptr ||
-                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(s.layer),
+                    cudaMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
                                     cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
                     if (!pending.empty()) {
                         cudaEventRecord(adapt_ev, adapt_stream);
@@ -223,7 +234,8 @@ int decode(Context& context) {
         std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        // the MTP's window: the chain (kMtpChainMax) bounds it; a wide --spec leaves the rest to the lookup
+        const int S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, std::min(o.spec, basalt::core::kMtpChainMax));
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         if (use_mtp && !mtp.prewarm(err)) {
             basalt::log::error("basalt", "mtp: capturing the draft graphs failed: %s", err.c_str());
@@ -340,6 +352,8 @@ int decode(Context& context) {
         if (!ver.wait_commit(err)) {
             return fatal_start_error(err);
         }
+        if (const std::string pr = ver.profile_report(); !pr.empty())
+            basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
         cli::print_speculation({
             .o = o, .g = g, .drive = drive,
             .pool = pool, .src = src, .srcp = srcp,

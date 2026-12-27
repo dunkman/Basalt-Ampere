@@ -17,6 +17,13 @@ struct ScriptRange {
 };
 
 constexpr ScriptRange kScriptRanges[] = {
+    {0x0041u, 0x005Au, kScriptLatin},       // A-Z
+    {0x0061u, 0x007Au, kScriptLatin},       // a-z
+    {0x00AAu, 0x00AAu, kScriptLatin},       // feminine ordinal
+    {0x00BAu, 0x00BAu, kScriptLatin},       // masculine ordinal
+    {0x00C0u, 0x00D6u, kScriptLatin},       // Latin-1 letters
+    {0x00D8u, 0x00F6u, kScriptLatin},       // Latin-1 letters, around the multiplication sign
+    {0x00F8u, 0x024Fu, kScriptLatin},       // Latin-1 remainder, Extended-A and -B
     {0x0370u, 0x03FFu, kScriptGreek},       // Greek and Coptic
     {0x1F00u, 0x1FFFu, kScriptGreek},       // Greek Extended
     {0x0400u, 0x052Fu, kScriptCyrillic},    // Cyrillic + Supplement
@@ -43,7 +50,75 @@ constexpr ScriptRange kScriptRanges[] = {
 
 constexpr float kAutoPenalty = -10.0f;
 
+void mark_token(const std::string& b, uint8_t& mark) {
+    if (b.find("```") != std::string::npos) mark |= ScriptVocab::kMarkFence;
+    else if (b.find('`') != std::string::npos) mark |= ScriptVocab::kMarkTick;
+}
+
+// Recognise one complete instruction. A language mentioned as the source, in a quote, or in
+// ordinary prose is not evidence that its script should be allowed throughout the answer.
+uint16_t target_script(std::string_view line) {
+    auto next = [&] {
+        const size_t end = line.find(' ');
+        const auto word = line.substr(0, end);
+        line.remove_prefix(end == std::string_view::npos ? line.size() : end + 1);
+        return word;
+    };
+    auto word = next();
+    if (word == "please") word = next();
+    if (word != "translate") return 0;
+    word = next();
+    if (word == "the" || word == "this") word = next();
+    if (word == "following") word = next();
+    if (word == "english") word = next();
+    if (word == "text" || word == "sentence" || word == "phrase" || word == "word") word = next();
+    if (word != "into" && word != "to") return 0;
+    word = next();
+    if (word == "natural" || word == "polite" || word == "formal" || word == "informal") word = next();
+    if (!line.empty()) return 0;
+    if (word == "japanese") return kScriptKana;  // begin also allows Kanji for Kana
+    if (word == "chinese") return kScriptCJK;
+    if (word == "korean") return kScriptHangul;
+    if (word == "russian") return kScriptCyrillic;
+    if (word == "thai") return kScriptThai;
+    if (word == "arabic") return kScriptArabic;
+    if (word == "hebrew") return kScriptHebrew;
+    if (word == "hindi") return kScriptDevanagari;
+    return 0;
+}
+
 }  // namespace
+
+uint16_t translation_script(const int64_t* turn, size_t n, bool has_role,
+                            const std::function<std::string_view(int32_t)>& token_bytes) {
+    // Tokens need not line up with words. Never cross a control token or infer a target from a cut-off prefix.
+    char line[128];
+    size_t len = 0, seen = 0;
+    char boundary = 0;
+    if (has_role && (n == 0 || token_bytes((int32_t) turn[0]) != "user")) return 0;
+    for (size_t i = has_role ? 1 : 0; i < n; ++i) {
+        const auto part = token_bytes((int32_t) turn[i]);
+        if (part.empty()) break;
+        for (char c : part) {
+            if (++seen > sizeof(line)) return 0;
+            if (c == '\t' || c == '\r') c = ' ';
+            if (boundary == '.') return c == ' ' || c == '\n' ? target_script({line, len}) : 0;
+            if (boundary == '(') return (unsigned char) c >= 0x80 ? target_script({line, len}) : 0;
+            if (c == '\n' && !len) continue;
+            if (c == ':' || c == '!' || c == '\n') return target_script({line, len});
+            if (c == '.' || (c == '(' && len && line[len - 1] == ' ')) {
+                boundary = c;
+                continue;
+            }
+            if (c == ' ' && (!len || line[len - 1] == ' ')) continue;
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (!len && c != 'p' && c != 't') return 0;
+            if (c != ' ' && (c < 'a' || c > 'z')) return 0;
+            line[len++] = c;
+        }
+    }
+    return boundary == '(' ? 0 : target_script({line, len});
+}
 
 uint16_t classify_utf8_scripts(std::string_view text) {
     uint16_t mask = 0;
@@ -77,8 +152,10 @@ uint16_t classify_utf8_scripts(std::string_view text) {
 
 void ScriptVocab::build(const std::vector<std::string>& token_bytes, const std::vector<int32_t>& end_ids) {
     scripts_.assign(token_bytes.size(), 0);
+    marks_.assign(token_bytes.size(), 0);
     for (size_t i = 0; i < token_bytes.size(); ++i) {
         if (!token_bytes[i].empty()) scripts_[i] = classify_utf8_scripts(token_bytes[i]);
+        mark_token(token_bytes[i], marks_[i]);
     }
     for (int32_t e : end_ids) {
         if (e >= 0 && (size_t) e < scripts_.size()) scripts_[(size_t) e] = 0;
@@ -88,9 +165,11 @@ void ScriptVocab::build(const std::vector<std::string>& token_bytes, const std::
 void ScriptVocab::build(const grammar::Vocab& vocab) {
     const size_t n = vocab.size();
     scripts_.assign(n, 0);
+    marks_.assign(n, 0);
     for (size_t i = 0; i < n; ++i) {
         const std::string& b = vocab.bytes((int32_t) i);
         if (!b.empty()) scripts_[i] = classify_utf8_scripts(b);
+        mark_token(b, marks_[i]);
     }
     for (int32_t e : vocab.end_ids()) {
         if (e >= 0 && (size_t) e < scripts_.size()) scripts_[(size_t) e] = 0;
@@ -136,6 +215,9 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
                         uint16_t extra_allowed) {
     on = false;
     hard_ban = false;
+    latin_mode = false;
+    fence_open = false;
+    inline_open = false;
     banned_mask = 0;
     emitted_pos = 0;
     last_hit_pos.fill(-1);
@@ -144,6 +226,16 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
         on = true;
         hard_ban = true;
         banned_mask = kScriptCJK | kScriptHangul;
+        return;
+    }
+    if (mode == CommonOptions::ScriptFilter::ban_latin) {
+        // Latin is not in kAllGuardedScripts: auto must never punish it. This mode bans it alone, and
+        // only when the last user turn has no Latin to keep (an English system turn does not count).
+        if ((sv->prompt_scripts(prompt, n_prompt) & kScriptLatin) != 0) return;
+        on = true;
+        hard_ban = false;
+        latin_mode = true;
+        banned_mask = kScriptLatin;
         return;
     }
     const uint16_t pmask = (uint16_t) (sv->prompt_scripts(prompt, n_prompt) | extra_allowed);

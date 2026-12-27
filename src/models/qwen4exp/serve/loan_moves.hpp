@@ -95,7 +95,10 @@ struct RoutedTrade {
 int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t* in_ram, const uint8_t* lent_out,
                            int32_t n, int64_t first, std::vector<RoutedTrade>& out);
 
-/// Whether a prompt read beside decoding slots can lay its buffers in memory of its own instead of lending cache
+/// Free bytes to leave after transient prompt allocation. Shared cards retain headroom for KV growth.
+uint64_t prompt_floor(int64_t reserve_mib, bool explicit_reserve, bool solo);
+
+/// Whether a prompt read can lay its buffers in memory of its own instead of lending cache
 /// slots: `need` bytes must fit in the card's free memory with `reserve` bytes left free after it.  Then no expert
 /// leaves the cache for the read, and the decoding slots compute every expert where they did before it.
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes);

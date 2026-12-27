@@ -2,6 +2,7 @@
 #include "basalt/core/loader.hpp"
 
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/q8_bf16.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -18,6 +19,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace basalt::core {
 
@@ -79,6 +81,9 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         }
+        case Conv::Q8_0ToBf16:
+            q8_0_to_bf16(src, n / 34, out);
+            break;
     }
 }
 
@@ -90,6 +95,7 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToF32: return 2;
         case Conv::Bf16ToQ8_0:
         case Conv::Bf16ToQ4_0: return 64;
+        case Conv::Q8_0ToBf16: return 34;
         default: return 1;
     }
 }
@@ -104,6 +110,7 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToF32: return in * 2;
         case Conv::Bf16ToQ8_0: return in / 64 * 34;
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
+        case Conv::Q8_0ToBf16: return in / 34 * 64;
         default: return in;
     }
 }
@@ -289,6 +296,43 @@ struct Task {
     uint64_t off, len;   // the piece of the item's file bytes
 };
 
+// A host range may be a run of whole device reads. Share their staging buffers
+// only when they cover it exactly. Partial hits keep the original host read.
+struct Mirror {
+    uint8_t* dst = nullptr;
+    size_t item = 0;
+};
+
+std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
+    std::map<std::pair<int, uint64_t>, size_t> gpu;
+    std::vector<Mirror> result(items.size());
+    if (std::none_of(items.begin(), items.end(), [](const LoadItem& it) { return it.host && !it.from; })) return result;
+    std::vector<size_t> run;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (it.from || it.from_device >= 0 || it.conv != Conv::Copy || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
+        if (it.dev) {
+            gpu.emplace(std::make_pair(it.file, it.off), i);
+            continue;
+        }
+        if (it.count != it.bytes) continue;
+        run.clear();
+        uint64_t offset = 0;
+        while (offset < it.bytes) {
+            const auto found = gpu.find({it.file, it.off + offset});
+            if (found == gpu.end() || result[found->second].dst) break;
+            const auto n = items[found->second].bytes;
+            if (n > it.bytes - offset) break;
+            run.push_back(found->second);
+            offset += n;
+        }
+        if (offset != it.bytes) continue;
+        result[i] = {it.host, i};
+        for (size_t j : run) result[j] = {it.host + (items[j].off - it.off), i};
+    }
+    return result;
+}
+
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
     cudaStream_t stream = nullptr;
@@ -299,9 +343,11 @@ struct DevState {
 
 struct Loader::Impl {
     int threads;
-    std::map<std::string, FileHandle> files;   // by path, or "fd:<n>"
+    std::map<std::pair<std::string, bool>, FileHandle> files;   // path or "fd:<n>", and this run's direct I/O policy
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
+    bool pinned_unavailable = false;
+    bool fail_pinned = false;
     uint64_t cap = 0, out_cap = 0;   // the largest piece a slot reads, and what a conversion makes of one
     bool all_direct = true;                  // every file opened unbuffered
     std::atomic<uint64_t> buffered_bytes{0};   // bytes that were read the ordinary way after all
@@ -365,7 +411,7 @@ struct Loader::Impl {
 
     bool alloc(uint8_t*& alloc, uint8_t*& aligned, uint64_t bytes) {
         if (pinned) {
-            if (cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
+            if (fail_pinned || cudaHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
                 alloc = nullptr;
                 return false;
@@ -379,52 +425,83 @@ struct Loader::Impl {
         return true;
     }
 
+    void free_out_staging() {
+        for (auto& w : workers)
+            for (Slot& s : w->slot) {
+                release(s.out_alloc);
+                s.out_alloc = nullptr;
+                s.out = nullptr;
+            }
+        out_cap = 0;
+    }
+
     // `n` workers' slots for pieces of up to `piece` bytes: sized to the plan, so a small phase takes small buffers
     bool staging(int n, uint64_t piece, uint64_t out_piece, bool want_pinned, std::string& err) {
         if (n <= 0) return true;
-        want_pinned = want_pinned || pinned;   // pinned memory serves host reads too
-        if ((int) workers.size() >= n && pinned == want_pinned && piece <= cap && out_piece <= out_cap) return true;
-        if (pinned != want_pinned || piece > cap || out_piece > out_cap) free_staging();
-        pinned = want_pinned;
-        cap = std::max(cap, piece);
-        out_cap = std::max(out_cap, out_piece);
-        while ((int) workers.size() < n) workers.push_back(std::make_unique<Worker>());
-        for (auto& w : workers)
-            for (Slot& s : w->slot) {
-                if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
-                    err = std::string("no ") + (pinned ? "pinned " : "") + "memory for the file read staging (" +
-                          std::to_string(workers.size() * 2 * (cap + 2 * kAlign) >> 20) +
-                          " MiB): free memory or load again" + platform::commit_headroom_note();
-                    free_staging();
-                    return false;
+        const bool try_pinned = (want_pinned && !pinned_unavailable) || pinned;   // pinned memory serves host reads too
+        if ((int) workers.size() >= n && pinned == try_pinned && piece <= cap && out_piece <= out_cap) return true;
+        if (pinned != try_pinned || piece > cap) {
+            free_staging();
+        } else if (out_piece > out_cap) {
+            // Keep already-allocated raw staging intact and only grow conversion buffers.
+            free_out_staging();
+        }
+        const uint64_t want_cap = std::max(cap, piece);
+        const uint64_t want_out = std::max(out_cap, out_piece);
+        const size_t want_workers = std::max(workers.size(), (size_t) n);
+        auto populate = [&](bool use_pinned) -> bool {
+            pinned = use_pinned;
+            cap = want_cap;
+            out_cap = want_out;
+            while (workers.size() < want_workers) workers.push_back(std::make_unique<Worker>());
+            for (auto& w : workers)
+                for (Slot& s : w->slot) {
+                    if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
+                        free_staging();
+                        return false;
+                    }
+                    if (out_cap > 0 && s.out == nullptr && !alloc(s.out_alloc, s.out, out_cap)) {
+                        free_staging();
+                        return false;
+                    }
                 }
-                if (out_cap > 0 && s.out == nullptr && !alloc(s.out_alloc, s.out, out_cap)) {
-                    err = "no memory for the file read staging" + platform::commit_headroom_note();
-                    free_staging();
-                    return false;
-                }
-            }
-        return true;
+            return true;
+        };
+        if (populate(try_pinned)) return true;
+        const uint64_t mib = (((uint64_t) want_workers * 2 * (want_cap + 2 * kAlign + want_out)) + (1ull << 20) - 1) >> 20;
+        if (try_pinned) {
+            // Under WSL2's ~1 GiB per-process pinned-memory ceiling, prior host allocations (embeddings, checkpoints)
+            // can leave too little pinned headroom for staging; fall back to aligned pageable staging instead of failing.
+            basalt::log::warn("basalt loader",
+                              "cannot pin %llu MiB for file read staging, falling back to pageable staging",
+                              (unsigned long long) mib);
+            pinned_unavailable = true;
+            if (populate(false)) return true;
+        }
+        err = "no memory for the file read staging (" + std::to_string(mib) +
+              " MiB): free memory or load again" + platform::commit_headroom_note();
+        return false;
     }
 
-    bool open(const LoadPlan::File& file, FileHandle*& out, std::string& err) {
+    bool open(const LoadPlan::File& file, bool allow_direct, FileHandle*& out, std::string& err) {
         const std::string key = file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path;
-        auto it = files.find(key);
+        const auto mode_key = std::make_pair(key, allow_direct);
+        auto it = files.find(mode_key);
         if (it == files.end()) {
             FileHandle f;
             if (file.fd >= 0) {
-                f.direct = platform::open_unbuffered(file.fd);
+                f.direct = allow_direct ? platform::open_unbuffered(file.fd) : -1;
                 f.buffered = file.fd;
                 f.owns_buffered = false;
             } else {
-                f.direct = platform::open_unbuffered(file.path);
+                f.direct = allow_direct ? platform::open_unbuffered(file.path) : -1;
                 f.buffered = platform::open_fd_utf8(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
                 err = "cannot open " + (file.fd >= 0 ? key : file.path);
                 return false;
             }
-            it = files.emplace(key, f).first;
+            it = files.emplace(mode_key, f).first;
         }
         if (it->second.direct < 0) all_direct = false;
         out = &it->second;
@@ -447,9 +524,38 @@ bool Loader::prepare(const std::vector<int>& devices, std::string& err) {
     (void) cudaSetDevice(prev);
     return true;
 }
+bool Loader::preallocate_staging(std::string& err) {
+    return impl_->staging(impl_->threads, kChunk, 0, /*want_pinned=*/true, err);
+}
 Loader::~Loader() = default;
-void Loader::release_staging() { impl_->free_staging(); }
+void Loader::release_staging() {
+    impl_->free_staging();
+    impl_->pinned_unavailable = false;
+}
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
+bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
+void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
+
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
+                     uint64_t available_bytes, uint64_t cgroup_limit_bytes) {
+    if (file_bytes < kPageCacheMinBytes) return false;
+    if (extra_host_bytes > UINT64_MAX - file_bytes) return false;
+    const uint64_t sum = file_bytes + extra_host_bytes;
+    if (kPageCacheMarginBytes > UINT64_MAX - sum) return false;
+    const uint64_t need = sum + kPageCacheMarginBytes;
+    return available_bytes >= need && cgroup_limit_bytes >= need;
+}
+
+bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
+                            uint64_t* available_bytes_out) {
+    if (file_bytes < kPageCacheMinBytes) return false;
+    platform::HostMemory hm;
+    if (!platform::host_available_memory(hm)) return false;
+    // cached file pages take RAM and no commit charge; the host buffers beside them take both
+    const uint64_t ram = hm.physical().available;
+    if (available_bytes_out != nullptr) *available_bytes_out = ram;
+    return extra_host_bytes <= hm.available && page_cache_fits(file_bytes, extra_host_bytes, ram, hm.cgroup_limit);
+}
 
 namespace {
 
@@ -515,12 +621,33 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
             }
     }
+    // Keep the OS page cache active on large loads when free host memory comfortably holds both the file and
+    // the host allocations with margin; otherwise use O_DIRECT so large reads never evict active memory.
+    const auto mirror = mirrors(items);
+    uint64_t plan_file_bytes = 0, plan_host_bytes = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (it.from == nullptr) {
+            // A mirrored host destination still needs RAM, but its device reads already count the file bytes.
+            if (!it.host || !mirror[i].dst) plan_file_bytes += it.bytes;
+            if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
+        }
+    }
+    bool allow_direct = true;
+    uint64_t avail_bytes = 0;
+    if (should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes)) {
+        allow_direct = false;
+        basalt::log::info("basalt loader",
+                          "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
+                          (double) avail_bytes / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
+                          (double) plan_host_bytes / 1073741824.0);
+    }
     for (size_t i = 0; i < handles.size(); ++i)
-        if (!m.open(plan.files()[i], handles[i], err)) return false;
+        if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
 
     // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
-    // model queued its items in, and a RAM tier's pages are taken only after the cards' bytes are read.
+    // model queued its items in. A host mirror of a card read lands with that read, before the staging slot is reused.
     std::vector<Task> rounds[2], host_reads;
     uint64_t piece = 0, out_piece = 0, device_bytes = 0;
     size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
@@ -528,8 +655,11 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         if (items[i].from == nullptr && items[i].dev != nullptr) last_card_item = i;
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
-        const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
+        // (a Q8_0 block of 34 bytes becomes 64: whole blocks per piece)
+        const uint64_t step = items[i].conv == Conv::Q8_0ToBf16 ? (kChunk / 4 / 34) * 34 :
+                              items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
         const bool from_file = items[i].from == nullptr;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
@@ -557,12 +687,16 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     if (any_dev) {
         if (cudaGetDevice(&prev_device) != cudaSuccess) prev_device = 0;
         // fills made on the legacy stream (zeroed arenas) are ordered before the copies below
-        for (int d : devices)
-            if (cudaSetDevice(d) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-                err = "cannot select device " + std::to_string(d) + " for the load";
+        for (int d : devices) {
+            const auto fail = [&](const char* call, cudaError_t e) {
+                err = std::string(call) + ": " + cudaGetErrorString(e) + " (code " + std::to_string((int) e) +
+                      "), device " + std::to_string(d) + " for the load";
                 (void) cudaSetDevice(prev_device);
                 return false;
-            }
+            };
+            if (const cudaError_t e = cudaSetDevice(d); e != cudaSuccess) return fail("cudaSetDevice", e);
+            if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return fail("cudaDeviceSynchronize", e);
+        }
     }
 
     // the last device read queued: the bar reads RAM, and the log says when the cards had their share
@@ -737,6 +871,11 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 (void) cudaEventRecord(ds->ev[s], ds->stream);
                 pending[s] = true;
                 pending_dev[s] = it.device;
+                if (const auto& copy = mirror[t.item]; copy.dst) {
+                    // The staged bytes stay immutable until the device copy completes.
+                    std::memcpy(copy.dst + t.off, src, (size_t) t.len);
+                    LoadProgress::placed(t.len, share_of[copy.item]);
+                }
             }
             LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
                                  share_of[t.item]);

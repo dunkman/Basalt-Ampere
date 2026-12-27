@@ -72,6 +72,12 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
     return routed;
 }
 
+uint64_t prompt_floor(int64_t reserve_mib, bool explicit_reserve, bool solo) {
+    const uint64_t reserve = (uint64_t) std::max<int64_t>(0, reserve_mib) << 20;
+    if (!solo) return reserve + (1ull << 30);
+    return explicit_reserve ? reserve : std::min<uint64_t>(reserve, 128ull << 20);
+}
+
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes) {
     return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
 }

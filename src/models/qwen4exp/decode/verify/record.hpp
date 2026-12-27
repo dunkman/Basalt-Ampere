@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include <cstdlib>
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <string>
 #include <vector>
@@ -57,7 +58,7 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.tail_on() && (!v_.batch_rec_ || (v_.batch_dm_ && T <= v_.dm_rows_));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
+    const bool dm = v_.tail_on() && T <= v_.dm_rows_ && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
@@ -65,8 +66,8 @@ struct Verifier::WindowRecorder {
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
                         (basalt::models::qwen4exp::shape_is_flash() ||
                          basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
-    // on sm_89 (no PDL), fusing the FFN read + router on 512-expert Flash-Next delays shared_expert fork; on
-    // 256-expert Qwen4-35B-A3B the FFN read has no fused router so shared_expert still forks immediately after it.
+    // on sm_89 (no PDL), fusing the router (+ glue) into the FFN read on 512-expert Flash-Next delays
+    // shared_expert fork; both HC reads remain fused under dec_hc, while dec_hc_ffn gates only the fused router.
     const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
         if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
         return (BASALT_CUDA_CC >= 90) || (ne != 512);
@@ -93,6 +94,7 @@ struct Verifier::WindowRecorder {
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
+    int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 

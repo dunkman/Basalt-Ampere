@@ -49,6 +49,9 @@ void quantize_q8_K_avx2(const float*, void*, int64_t) { absent("quantize_q8_K_av
 void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq512_gu_rows");
 }
+void iq512_novbmi_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq512_novbmi_gu_rows");
+}
 void iq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("iq512_rows"); }
 void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq256_gu_rows");
@@ -116,17 +119,38 @@ void mxfp4_512_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, 
 void mxfp4_512_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("mxfp4_512_down_rows_base");
 }
+void mxfp4_512_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {
+    absent("mxfp4_512_sparse_down_rows");
+}
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_gu_rows");
 }
+void kq256_gu_rows_base(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_gu_rows_base");
+}
+void kq256_gu_rows_vnni(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_gu_rows_vnni");
+}
 void kq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq256_rows"); }
+void kq256_rows_base(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_rows_base");
+}
+void kq256_rows_vnni(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("kq256_rows_vnni");
+}
 
 namespace exl3_detail {
 void rows_avx2(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx2"); }
+void rows_avx2_base(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) {
+    absent("exl3 rows_avx2_base");
+}
+void rows_avx2_vnni(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) {
+    absent("exl3 rows_avx2_vnni");
+}
 void rows_avx512(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx512"); }
 void prep_avx2(const float*, const uint8_t*, int, Exl3Act&) { absent("exl3 prep_avx2"); }
-void prep_stq_avx2(const float*, const uint8_t*, int, Exl3Act&) { absent("stq prep_stq_avx2"); }
+void prep_stq_avx2(const float*, const uint8_t*, int, int, Exl3Act&) { absent("stq prep_stq_avx2"); }
 void finish_avx2(float*, const uint8_t*, int, int) { absent("exl3 finish_avx2"); }
 void stq_rows_avx2(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) {
     absent("stq_rows_avx2");

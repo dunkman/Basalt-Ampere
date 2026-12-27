@@ -94,9 +94,9 @@ const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu(enum ggml_type type)
 // Each instruction set's table, whatever this CPU has (parity tests compare them).
 const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx2(enum ggml_type type);
 const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx512(enum ggml_type type);
-// The AVX-512 build without VNNI or VBMI (Skylake-SP / -X, Cascade Lake): picked where cpu_avx512_base_ok().
+// The AVX-512 build without VNNI or VBMI, picked where cpu_avx512_base_ok() and not cpu_avx512_ok().
 const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_avx512base(enum ggml_type type);
-// The Arm64 build's table (ggml_cpu_dots_neon.c); the two above exist on x86-64 only, this one on Arm64 only.
+// The Arm64 build's table (ggml_cpu_dots_neon.c); those above exist on x86-64 only, this one on Arm64 only.
 const struct ggml_type_traits_cpu* ggml_get_type_traits_cpu_neon(enum ggml_type type);
 
 // MXFP8 rows (type 46) with the activation converted once: `prep` turns a Q8_0 row (n a multiple of 128) into

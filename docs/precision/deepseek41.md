@@ -27,7 +27,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 | Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
 | Compressed rows | E2M1, an E4M3 scale per 16 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
 | Indexer keys and queries | E2M1, a power-of-two scale per 32 values (`--kv fp16`: fp16 keys, fp32 queries) | fp32 scores |
-| Output head | Q6_K | fp32 logits |
+| Output head | Q6_K | q8_1 activations, fp32 logits; when all experts on the head card are GPU-resident with spare VRAM headroom, greedy and narrow `top_k <= 64` decode (and DSpark) use a two-stage verify head (`q6k_vhead`: 2-bit proxy screening top-256 candidates, exact `Q6_K` `native_mmvq` rescoring on candidates, matching full `native_mmvq` on target top candidates; in DSpark, `q6k_vhead` runs before `dspark_markov_bias`, so proposals can differ if Markov bias would lift a token outside the raw top-64 while target verification remains lossless); full exact `native_mmvq` runs directly for wide sampling, logit bias, penalties, or `--diag-logits`, and lazily recomputes before `resample_row`, `row_logprobs`, or `copy_logits` |
 
 The NVFP4 pack differs in four rows: routed experts NVFP4 (E2M1 codes, an E4M3 scale per 16 values, an FP32 scale per matrix;
 q8_1 activations on the GPU, Q8_0 on the CPU), attention and shared-expert projections Q8_0 of NVIDIA's FP8 values, the Engram
@@ -45,10 +45,16 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
+  An all-STQ pack's short prompt chunks compute experts with few rows on the CPU, so there the worker count can change a token too.
+  On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission.
+  With automatic placement on Flash 1017 UD-IQ1_M, this changed mean KLD against BF16 from 0.279737 to 0.280268
+  (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.
+  These are paired standard errors over 100 WikiText-2 chunks with FP8 KV and speculation off
+  ([measurement and revisions](https://github.com/jesdga95/basalt/pull/2293)).
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
-- **STQ `v8` GPU modes:** Supported on single GPU and multi-GPU `--gpu-mode split`; `--gpu-mode peer` is refused because peer kernels take `q8_1` activations and uniform per-layer strides.
+- **STQ `v8` GPU modes:** Supported on single GPU, two-GPU `--gpu-mode split`, and multi-GPU `--gpu-mode peer` (including `-DPEER_ADA=ON`). Peer decode runs the same `exl3_expert_grouped_v8` float-activation kernel as the main card (bitwise identical per expert); peer prefill runs the same fused (`<= 24` rows) and FP16-dequant + GEMM (`> 24` rows) kernels over peer-homed and rate-balanced RAM experts, matching single-card prefill within FP16 GEMM rounding where that leaves no experts to the CPU.
 
 ## Prompt path
 
@@ -96,6 +102,57 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
 - State is saved or resumed only at a read's end.
 
+### Short text guard
+
+`--short-text-guard` (off by default, **changes output**; DeepSeek-V4.1-Flash-1214 only). The checkpoint routes token 0 at the start of
+a text through a chain of its own experts, which make its hidden state very large. In a short text another token can take that chain,
+and the reply then breaks off or repeats itself ("Hi! How can / can I help you today?"). With the option, while prompt and reply
+together are at most 128 tokens, every text row but the one at position 0 keeps off these 22 experts
+([where the cause was found](https://github.com/sgl-project/sglang/pull/58929)). Rows past 128 tokens route as without the option,
+but they read the cache the first ones wrote: a chat that starts short and grows keeps its guarded rows, and one read again from its
+start at more than 128 tokens has none. The other way round, a short prompt that goes on from the cached start of a longer one keeps
+that start's unguarded rows.
+
+Measured on the STQ 1.75 bpw pack, an RTX 4090, `--spec 0`, frozen expert placement (a repeat gives the same rows), ± one standard
+error; KLD and NLL are against the same build without the option:
+
+| | without | with |
+|---|---:|---:|
+| Damaged replies to 40 greetings behind 0 to 96 words of system text (240) | 70 | 0 |
+| 48 texts in chat form, 121 tokens, the reply's 60 rows: NLL a token | | −0.009 ± 0.003 |
+| the same, mean KLD / same first choice | | 0.0085 ± 0.0005 / 95.8 % |
+| 72 pieces cut out of code, documentation and logs, no chat form, 119 rows: NLL a token | | +0.039 ± 0.006 |
+| the same, mean KLD / same first choice | | 0.055 ± 0.002 / 89.6 % |
+
+So chats gain and raw text that starts in the middle loses, most of it in its first 32 tokens: the option is for chats, not for
+completions of bare text.
+
+### Prompt replay
+
+`--prompt-replay` (off by default, **changes output**) shortens the prompt skip: layers 20 to 39 run only a read's last 128
+positions (their window), and 8 more that the window rings can step back, with their windows clipped there. Every earlier row
+stops at layer 20's compressor. DeepSeek's technical report replays 128 positions in its own prefill and simulates that in
+post-training.
+
+- State is saved only from one position before a replayed read's end on, so that a restored state's window rings can still
+  step back. Within a session, a rewind can step back up to 8 positions from the furthest one written, not past the replay's
+  start.
+- Conversations saved on disk with the flag are not resumed by a server without it, nor the other way round.
+- The drafter's features of a replayed read come from the same rows at every layer it taps; its window holds only replayed rows.
+- Cost, one card at 450 W, engine defaults, against the same build without the flag. The tokens generated after a read, 24 prompts
+  of 1K to 6K tokens (3,798 rows): KL 0.0045 ± 0.0003 and the same top-1 on 97.7 to 97.8% of rows, where two runs without the
+  flag give 0.0037 ± 0.0002 and 98.3%. 30 of 30 planted facts recalled. At 12K, 24K and 48K tokens (24
+  prompts, 3,739 rows, a fixed answer scored): KL 0.0044 ± 0.0002 and 97.4%; two runs without the flag, 0.0040 ± 0.0002 and
+  97.2%.
+- Against BF16, the quality gate on 1214 UD-IQ1_M: 100 chunks, one card, placement fixed (`--diag-tier-frozen --diag-tier-ram
+  304`). It reads each chunk's first 256 tokens as a prompt, of which layers 20 to 39 then run the last 136, and scores the
+  rest through decode. KL 0.3545 without the flag and 0.3568 with it (paired difference +0.0023 ± 0.0007), top-1 81.25% and
+  81.19% (-0.07 ± 0.06 points), PPL 3.1808 and 3.1977 (ratio up 0.0062 ± 0.0013). The base is the 1017 BF16 one, so only
+  the differences measure the flag.
+- The chat-conversation quality suite has not been run with the flag.
+- Speed, `basalt-bench -p 1024,4096,16384`: prompt reads go from 321 to 415 t/s (+29%), 912 to 1,261 t/s (+38%) and 2,352 to
+  2,814 t/s (+20%). Decode does not change.
+
 ## Verify windows
 
 `--spec` runs up to 8 rows at once (the default is 6). With placement fixed (`--diag-tier-frozen --diag-tier-ram 304`), every row's logits equal plain decode's, bit for bit, in windows of 2, 3, 5 and 8 rows, for the drafter too. Sampled text at
@@ -120,7 +177,7 @@ on one:
 
 | Pack | PPL | KLD mean | KLD median | KLD p99 | Top-1 |
 |---|---:|---:|---:|---:|---:|
-| UD-IQ1_M (the published pack) | 3.0456 | 0.2779 | 0.0566 | 2.86 | 83.88% |
+| 1017 UD-IQ1_M (the published pack) | 3.0456 | 0.2779 | 0.0566 | 2.86 | 83.88% |
 | UD-IQ2_XXS (published, fp16 caches) | 3.1074 | 0.2408 | 0.0408 | 2.53 | 85.15% |
 | GSQ-RCO IQ2_XXS (tested, not shipped) | 3.6353 | 0.4311 | 0.0894 | 4.39 | 79.97% |
 | UD-Q2_K_XL (converted, not published) | 2.7356 | 0.1501 | 0.0201 | 1.76 | 88.42% |
@@ -142,6 +199,50 @@ Quantizing STQ CPU activations directly to `q15` (bit-exact across scalar, AVX2,
 
 Prompt skip cannot be scored this way (512-token chunks). On a 64K prompt, the 200 tokens after it match `--no-prompt-skip` closely
 (KL mean 6.2e-4 between the two runs).
+
+## 1214 UD-IQ1_M
+
+The [GGUF pack with the release's DSpark drafter](../models/deepseek41.md#pack) and BF16 projector is 242.104 GiB.
+On WikiText-2 it scored **3.3746 PPL** (100 chunks, 25,500 scored tokens, one token per verify window).
+The [published reference](quality.md#the-bf16-reference) is **1017 BF16**. Against it, mean KLD was 0.39776
+(median 0.10294, p99 3.6053) and top-1 agreement was 80.24%. These measure both the checkpoint change and
+quantization. Isolating quantization error requires a 1214 reference.
+
+One cold decode run on an RTX 5090 at 400 W and RTX 5060 Ti at 180 W, 121 GiB RAM, FP8 KV, default drafting.
+The quality and decode runs both placed 37 experts per layer on the main card, 45 on the peer, 302 in RAM and none on disk.
+
+| Fixture | Generated tokens | tok/s | ms/window |
+|---|---:|---:|---:|
+| Conversation | 844 | 92.4 | 21.24 |
+| Structured output | 8192 | 243.5 | 26.18 |
+| Prose | 1200 | 95.0 | 18.60 |
+
+The [1017 routing measurements](#lossy-routing-flags) used a different placement and a separate session.
+The two runs below reproduce the 1214 settings:
+
+```sh
+basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kv fp8 --kld 100 --kld-base dsv41-bf16-base.kld
+basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kv fp8 -t conv,struct,prose --seed 1
+```
+
+### 1214 STQ packs
+
+Community [1214 STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) are quantized directly from `deepseek-ai/DeepSeek-V4.1-Flash-1214` while keeping the native `MXFP8/BF16` trunk, `BF16` vision projector, `Q8_0` DSpark drafter and `Q6_K` Engram (`--ple-io direct`). Scored zero-spill on `basalt-bench --kld 100 --kv fp16` (`25,500` WikiText-2 rows) against a native `DeepSeek-V4.1-Flash-1214` reference (`base PPL 2.800`, separate from the `1017 BF16` reference above whose base PPL is `2.731`):
+
+| Pack | Avg bpw | Loaded (RAM + VRAM) | PPL | KLD mean | KLD median | KLD p99 | Top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt` | 3.250 | ~217 GiB | 2.8472 | 0.0308 | 0.0054 | 0.33 | 94.25% |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt` | 2.750 | ~185 GiB | 2.9255 | 0.0519 | 0.0092 | 0.55 | 92.76% |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` | 2.250 | ~154 GiB | 2.9730 | 0.0912 | 0.0164 | 1.02 | 90.55% |
+| `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw.basalt` | 1.750 | 122.1 GiB | 3.1752 | 0.1875 | 0.0398 | 1.97 | 85.92% |
+
+Across an additional 10-domain on-policy evaluation against native `1214` (coding, tool-calling, long-context, reasoning, multilingual and chat; full domain breakdown on the [Hugging Face model card](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt)), the four tiers score `97.44%` (`0.0117` KLD), `96.71%` (`0.0185`), `95.35%` (`0.0356`) and `93.06%` (`0.0765`) top-1 respectively, with `0` severe loops across 16k-token generation checks (loop guard off, including greedy `T=0`) and verified live `--vision dynamic` and parallel tool-calling.
+
+Reproduce the WikiText-2 KLD row for any tier with:
+
+```sh
+basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kv fp16 --ple-io direct --kld 100 --kld-base dsv41-1214-base.kld
+```
 
 ## Lossy routing flags
 

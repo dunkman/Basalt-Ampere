@@ -495,6 +495,19 @@ bool WeightTable::add_fp8(const std::string& name, int64_t ne0, int64_t ne1, con
     return true;
 }
 
+bool WeightTable::add_bf16(const std::string& name, int64_t ne0, int64_t ne1, const void* data) {
+    if (table_.count(name) != 0) return false;
+    WeightRef& r = table_[name];
+    r.data = data;
+    r.resident = data != nullptr;
+    r.bytes = (uint64_t) ne0 * ne1 * 2;
+    r.ne0 = ne0;
+    r.ne1 = ne1;
+    r.elements = ne0 * ne1;
+    r.kind = WeightKind::Bf16InF32;
+    return true;
+}
+
 bool WeightTable::set_i8(const std::string& name, const void* codes, const void* scales) {
     const auto it = table_.find(name);
     if (it == table_.end() || codes == nullptr || scales == nullptr) return false;
@@ -509,6 +522,20 @@ bool WeightTable::set_native(const std::string& name, const void* data, int type
     it->second.native_data = data;
     it->second.native_type = type;
     it->second.native_q8_1 = q8_1_scratch;
+    return true;
+}
+
+bool WeightTable::set_shape(const std::string& name, int64_t ne0, int64_t ne1, const void* data, uint64_t bytes) {
+    const auto it = table_.find(name);
+    if (it == table_.end()) return false;
+    it->second.ne0 = ne0;
+    it->second.ne1 = ne1;
+    it->second.elements = ne0 * (ne1 > 0 ? ne1 : 1);
+    if (data != nullptr) {
+        it->second.data = data;
+        it->second.resident = true;
+    }
+    if (bytes > 0) it->second.bytes = bytes;
     return true;
 }
 

@@ -423,13 +423,16 @@ template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 |
 // the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
 template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
-// three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
-// IQ3_S's would spill); the 2560-value rows as they were
-template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+// At 5120 values, IQ2_XXS fits four blocks per SM at 64 registers
+// without spilling. The other formats need more registers, especially
+// IQ2_S and IQ3_S. Leave the shorter 2560-value rows unchanged.
+template<int TG, int TU, int KC>
+inline constexpr int kGu2MinBlocks = KC != 160 || TG == 21 || TG == 22 ? 1
+                                    : TG == 16 && TU == 16 ? 4 : 3;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
-__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, TU, KC>)
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups,
@@ -457,9 +460,12 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
     return L.n_embd == 32 * kc && L.n_ff % 2 == 0 && L.gu_row % 4 == 0 && L.up_row % 4 == 0 && L.up_off % 4 == 0;
 }
 
-// The layers whose gate and up rows differ in type, as (gate, up) pairs: the kernels are built for these mixes only.
-// UD-IQ1_S: IQ2_S gate with IQ2_XXS up.
-#define GU_MIX(X) X(22, 16)
+// The layers whose gate and up rows differ in type, as (gate, up) pairs:
+// GU2_MIX: gu2::Fmt2-capable pairs (UD-IQ1_S: IQ2_S gate + IQ2_XXS up).
+// GU_MULTI_MIX: the grouped kernel reads each half with its own row type.
+#define GU2_MIX(X) X(22, 16)
+#define GU_MULTI_MIX(X) X(13, 12) X(12, 13) X(18, 23) X(23, 12)
+#define GU_MIX(X) GU2_MIX(X) GU_MULTI_MIX(X)
 
 // ---------------------------------------------------------------- DEC_GU2=2: a programmatic chain
 // The SwiGLU pass and the down kernel launched as programmatic dependents (gate/up -> SwiGLU -> down), each grid
@@ -489,14 +495,14 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
     }
 }
 
-template<typename... KArgs, typename... Args>
+template<unsigned Threads = 256, typename... KArgs, typename... Args>
 void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
     cudaLaunchAttribute at[1];
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
-    cfg.blockDim = dim3(256);
+    cfg.blockDim = dim3(Threads);
     cfg.dynamicSmemBytes = smem;
     cfg.stream = s;
     cfg.attrs = at;

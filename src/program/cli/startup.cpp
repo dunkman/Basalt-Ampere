@@ -1,12 +1,15 @@
 #include "startup.hpp"
 #include "arguments.hpp"
+#include "doctor.hpp"
 #include "help.hpp"
 #include "serve.hpp"
 
+#include "basalt_git.h"
 #include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -28,7 +31,7 @@ std::optional<int> resolve_adapter(const std::string& path, const model::ModelAd
                                    program::PackIdentity& identity, bool quiet = false) {
     basalt::core::ModelFile file;
     std::string err;
-    if (!file.open(path, err) || !file.load_meta(err)) {
+    if (!file.open(path, err, true) || !file.load_meta(err)) {
         if (quiet) return std::nullopt;
         basalt::log::error("basalt", "--model: %s", err.c_str());
         return 2;
@@ -69,7 +72,7 @@ void pack_tokens(const model::ModelAdapter& adapter, CommonOptions& o) {
     std::string err;
     std::vector<uint8_t> text;
     basalt::core::Json vocab;
-    if (!file.open(o.model, err) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
+    if (!file.open(o.model, err, true) || !file.load_meta(err) || !basalt::core::read_range(file.range("tokenizer/vocab.json"), text, err) ||
         !basalt::core::parse_json((const char*) text.data(), text.size(), vocab, err)) {
         basalt::log::warn("basalt", "the pack's vocabulary cannot be read (%s): no end-of-turn or turn token", err.c_str());
         return;
@@ -108,23 +111,28 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        std::printf("v%s\n", BASALT_VERSION);
+        // the release and the commit it was built from (none outside a git checkout); the server reads both from here
+        if (std::strcmp(BASALT_BENCH_GIT, "unknown") == 0) std::printf("v%s\n", BASALT_VERSION);
+        else std::printf("v%s (%s%s)\n", BASALT_VERSION, BASALT_BENCH_GIT, BASALT_BENCH_DIRTY ? "-dirty" : "");
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
-        static const char* const kFlags[] = {
-#include "engine_flags.inc"
-        };
-        for (const char* flag : kFlags) std::printf("%s\n", flag);
+        for (const char* flag : model::built_flag_names()) std::printf("%s\n", flag);
         return 0;
     }
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return doctor_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "config") == 0) return config_subcommand(argc, argv);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     basalt::platform::prefer_oom_victim();
     // the CPU expert pool keeps its speed while the window is in the background
     if (!basalt::platform::keep_full_speed())
         basalt::log::warn("basalt", "full-speed scheduling refused: decode slows while the window is in the background");
+    // a scheduled task starts its program at below-normal priority, and its pages are then the first to go to the page
+    // file when memory runs short
+    if (basalt::platform::leave_background_priority())
+        basalt::log::info("basalt", "started at background priority (a scheduled task's default): raised to normal");
     // Kernels load on first use: loading every kernel of the engine and of cuBLAS at context creation holds a few
     // hundred MiB of device memory for code that never runs.  The expert cache's sizing keeps back room for what loads
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
@@ -150,17 +158,19 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     }
     CommonOptions& o = *out;
-    if (adapter != nullptr) {
-        if (o.gpu_plan) o.plan_spec = adapter->planned_spec(o);
+    // the dry run (--gpu-plan) generates nothing: no token ids and no grammar forms
+    if (adapter != nullptr && o.gpu_plan) {
+        o.plan_spec = adapter->planned_spec(o);
+    } else if (adapter != nullptr) {
         pack_tokens(*adapter, o);
         // nothing would end a reply
-        if (o.eos_ids.empty() && o.generates && !o.gpu_plan && (o.serve || (o.max_new > 0 && o.stop_eos))) {
+        if (o.eos_ids.empty() && o.generates && (o.serve || (o.max_new > 0 && o.stop_eos))) {
             basalt::log::error("basalt", "this pack names no end-of-text token: give --eos-ids");
             return 2;
         }
         basalt::core::ModelFile file;
         std::string ferr;
-        const bool file_ok = !o.model.empty() && file.open(o.model, ferr) && file.load_meta(ferr);
+        const bool file_ok = !o.model.empty() && file.open(o.model, ferr, true) && file.load_meta(ferr);
         basalt::program::grammar::set_tool_form(file_ok ? adapter->tool_form(file) : adapter->tool_form());
         basalt::program::grammar::set_reply_form(file_ok ? adapter->reply_form(file) : adapter->reply_form());
     }
@@ -185,7 +195,7 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         return 2;
     }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
-    if (o.serve) basalt::platform::start_memory_watchdog(1ull << 30);
+    if (o.serve) basalt::platform::start_memory_watchdog(basalt::platform::load_ram_floor(basalt::platform::ram_reserve()));
     // the serve protocol's pipes carry bytes, so its newlines are the engine's own
     if (o.serve) basalt::platform::set_stdio_binary();
     return std::nullopt;

@@ -63,11 +63,13 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         // recurrence of each segment (a one-row segment writes its state back) and the gated norm with the output's q8_1,
         // then the out projection
         const bool want_pair = [&] {
-            if (const char* e = std::getenv("BASALT_GDN_PAIR")) return e[0] != '0';
-            if (BASALT_CUDA_CC >= 90) return true;
+#if BASALT_CUDA_CC >= 90
+            return true;
+#else
             int sms = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, v_.device_);
             return sms >= 96;   // RTX 4090 (128 SMs) / 6000 Ada win with dense_tc_pair; 56-SM 4070S prefers z_fork
+#endif
         }();
         const bool pair_ok = want_pair &&
                              kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
@@ -96,7 +98,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
             if (!z_fork) dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         }
-        dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, kVerifySegMaxT), n, cs, nullptr, 0, 0,
+        dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, v_.batch_seg_max_), n, cs, nullptr, 0, 0,
                               v_.gab_, !z_fork);
         if (z_fork) {
             cudaStreamWaitEvent(cs, v_.ev_join_, 0);
@@ -109,7 +111,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     // 2/3 the z projection runs on the side stream beside the recurrence (gdn_window.hpp)
     {
     // a batch window may take the fused recurrence where the qkv and z projections are one pair launch.  It runs each
-    // segment from its own state, and a segment holds at most kVerifySegMaxT rows, so a batch window of any width takes
+    // segment from its own state, and a segment holds at most kSegMaxT rows; a wider row count takes the whole window
     // it: the unfused chain rounds a row differently, and a slot's tokens would depend on how many rows the other slots
     // put in the window
     const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
@@ -118,7 +120,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
                          ? dec_gdnf_mode() : 0;
     auto rec = [&](const DecRecArgs& ra_in) {
 #if BASALT_CUDA_CC >= 90
-        if (v_.batch_rec_) dec_gdn_rec_seg(ra_in, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, kVerifySegMaxT), cs);
+        if (v_.batch_rec_) dec_gdn_rec_seg(ra_in, v_.segb_, (size_t) gi * gdn_floats, n, std::min(n, v_.batch_seg_max_), cs);
         else dec_gdn_rec(ra_in, n, cs);
 #else
         DecRecArgs ra_s = ra_in;
@@ -128,6 +130,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
 #endif
     };
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+    // the forked z joins back into the split kernel's sequence only; the dense path recomputes z on its own stream
+    const bool gdnf_split = gdnf_fork && n <= kernels::kSegMaxT;
     auto gdnf_z_side = [&] {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(v_.sh_cs_, v_.ev_fork_, 0);
@@ -190,7 +194,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         out_proj();
         goto gdn_done;
     }
-    if (gdnf_fork && gdnf == 3) gdnf_z_side();
+    if (gdnf_split && gdnf == 3) gdnf_z_side();   // its join is waited on only by the split path below
     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
     stamp(cur_step, 2);
     if (gdnf) {
@@ -201,7 +205,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
-        if (gdnf_fork) {
+        if (gdnf_split) {   // z forked beside the split kernel, up to kSegMaxT rows
             if (gdnf == 2) gdnf_z_side();
             ra.o = v_.y_;
             dec_gdn_rec_split(ra, n, cs);
@@ -235,7 +239,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
     stamp(cur_step, 3);
     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                  (const float*) wsa->data, gate, beta, (int) N, (int) HV,
-                 n, cs);
+                 n, cs, v_.batch_rec_ ? kernels::kGlueMaxT : kernels::kVerifySegMaxT);
     stamp(cur_step, 4);
     dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
     stamp(cur_step, 5);

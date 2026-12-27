@@ -13,13 +13,14 @@ from . import Arch, gguf_stem, register
 ENGRAM_TENSOR = "per_layer_token_embd.weight"
 ENGRAM_SECTION = "engram"
 ENGRAM_ROW_VALUES = 256
-IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8 = 20, 13, 14, 39, 43
+Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4, Q2_0, MXFP8 = 12, 13, 14, 20, 39, 42, 43
 # the Engram types the engine reads: ggml type -> (values in a block, bytes in a block). Keep in sync with
 # engram_block in src/models/deepseek41/engram_rows.hpp. MXFP8 is type 43 as Unsloth's standalone table
 # stores it (one E8M0 scale, then 32 E4M3 codes), which is not what the type's GGUF block geometry says
 # (one byte per value).
-ENGRAM_BLOCKS = {IQ4_NL: (32, 18), Q5_K: (256, 176), Q6_K: (256, 210), MXFP4: (32, 17), MXFP8: (32, 33)}
-ENGRAM_TYPES = "IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8"
+ENGRAM_BLOCKS = {Q4_K: (256, 144), Q5_K: (256, 176), Q6_K: (256, 210), IQ4_NL: (32, 18), MXFP4: (32, 17),
+                 Q2_0: (64, 18), MXFP8: (32, 33)}
+ENGRAM_TYPES = "Q4_K, Q5_K, Q6_K, IQ4_NL, MXFP4, Q2_0 or MXFP8"
 
 # The LICENSE file of the official model repository, with LF line endings.
 MIT = """MIT License
@@ -99,7 +100,7 @@ class DeepSeek41(Arch):
         tail = rest.strip("-_. ") if not rest or rest[0] in "-_. " else ""   # the base must end at a boundary
         return f"{base} {tail}" if tail else base
 
-    def check(self, kv, own, tensors=None):
+    def check(self, kv, own):
         from model_sections import ConvertError
         t = own.get(ENGRAM_TENSOR)
         if t is None:
@@ -114,6 +115,46 @@ class DeepSeek41(Arch):
         sizes = kv.get(P + "ple.head_vocab_sizes")
         if sizes and sum(int(x) for x in sizes) != int(t.shape[1]):
             raise ConvertError(f"the Engram heads hold {sum(int(x) for x in sizes)} rows, the table {int(t.shape[1])}")
+
+    # Tensors whose kernels read raw F32 (type 0) or BF16 (type 30) directly without a quantized matvec path.
+    # Keep in sync with validate_tensor_type in src/models/deepseek41/pack.cpp.
+    F32_GLOBAL = frozenset({"output_norm.weight"})
+    F32_LAYER = frozenset({
+        "attn_norm.weight", "ffn_norm.weight", "attn_kv_a_norm.weight", "attn_q_a_norm.weight",
+        "attn_compressor_norm.weight", "indexer.k_norm.weight", "attn_sinks.weight", "engram_gate.weight",
+        "exp_probs_b.bias", "exp_probs_b_vl.bias",
+        "hc_attn_fn.weight", "hc_attn_scale.weight", "hc_attn_base.weight",
+        "hc_ffn_fn.weight", "hc_ffn_scale.weight", "hc_ffn_base.weight",
+    })
+    F32_OR_BF16_LAYER = frozenset({"ffn_gate_inp.weight"})
+    BF16_LAYER = frozenset({
+        "attn_compressor_kv.weight", "attn_compressor_gate.weight",
+        "indexer.attn_k.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
+    })
+
+    def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
+        from model_sections import ConvertError
+        for name, t in tensors.items():
+            want = None
+            ok = True
+            if name in self.F32_GLOBAL:
+                ok = t.type_id == 0
+                want = "F32 (type 0)"
+            elif name.startswith("blk."):
+                parts = name.split(".", 2)
+                if len(parts) == 3 and parts[1].isascii() and parts[1].isdigit():
+                    suf = parts[2]
+                    if suf in self.F32_LAYER:
+                        ok = t.type_id == 0
+                        want = "F32 (type 0)"
+                    elif suf in self.F32_OR_BF16_LAYER:
+                        ok = t.type_id in (0, 30)
+                        want = "F32 (type 0) or BF16 (type 30)"
+                    elif suf in self.BF16_LAYER:
+                        ok = t.type_id in (8, 30)   # Q8_0 loads: the engine dequantizes it to BF16
+                        want = "BF16 (type 30) or Q8_0 (type 8)"
+            if not ok:
+                raise ConvertError(f"{name} is {t.type_name} (type {t.type_id}); expected {want}")
 
     def meta_extra(self, kv, tensors, own):
         t = own[ENGRAM_TENSOR]

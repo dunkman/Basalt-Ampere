@@ -402,9 +402,10 @@ int check_native(int n_embd, int n_ff, float limit) {
 
 int main(int argc, char** argv) {
 #if defined(BASALT_ARCH_X86)
-    const Isa isas[2] = {
+    const Isa isas[3] = {
         {"AVX2", ggml_get_type_traits_cpu_avx2, ggml_vec_dot_mxfp8_q8_0_scalar_avx2, ggml_mxfp8_q8_0_prep_avx2, ggml_mxfp8_q8_0_rows_avx2, cpu::cpu_avx2_ok()},
         {"AVX512", ggml_get_type_traits_cpu_avx512, ggml_vec_dot_mxfp8_q8_0_scalar_avx512, ggml_mxfp8_q8_0_prep_avx512, ggml_mxfp8_q8_0_rows_avx512, cpu::cpu_avx512_ok()},
+        {"AVX512-base", ggml_get_type_traits_cpu_avx512base, ggml_vec_dot_mxfp8_q8_0_scalar_avx512base, ggml_mxfp8_q8_0_prep_avx512base, ggml_mxfp8_q8_0_rows_avx512base, cpu::cpu_avx512_base_ok()},
     };
     const char* const first = "AVX2";
 #else

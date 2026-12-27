@@ -52,6 +52,13 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
     }
 }
 
+// The ggml dots a mode's rows equal bit for bit: those of the same vector width, which fixes the order of the sums.
+auto traits_of(Mode m) {
+    return m == Mode::Avx512       ? ggml_get_type_traits_cpu_avx512
+           : m == Mode::Avx512Base ? ggml_get_type_traits_cpu_avx512base
+                                   : ggml_get_type_traits_cpu_avx2;
+}
+
 // The card's softcapped SwiGLU (swiglu_softcap_q8_1_entries_kernel), spelled out here as the reference: the caps on gate
 // and up, the sigmoid on the raw gate.
 constexpr float kCapG = 1.5f, kCapU = 1.f;
@@ -60,27 +67,8 @@ double card_softcap(double g, double u) { return kCapG * std::tanh(g / kCapG) / 
 
 // `limited`: the SwiGLU limit at the median |gate/up| of the reference, so about half the values are capped or clamped;
 // `softcap`: the softcapped SwiGLU, its caps near the values' spread so that tanh bends them
-// Avx512Base runs where ggml's AVX-512 dot (a VNNI build) may not: its bitwise reference is its own single-token rows,
-// and on a CPU with VNNI the VNNI build's rows too, which they must equal bit for bit.
-int base_reference(bool gate, const uint8_t* w, size_t stride, size_t up, int n, const void* const* act, int T,
-                   std::vector<std::vector<float>>& ref, int rows, const cpu::SwiGlu& glu) {
-    int bad = 0;
-    std::vector<float> vnni(rows);
-    for (int t = 0; t < T; ++t) {
-        float* o1[1] = {ref[t].data()};
-        run_mode(Mode::Avx512Base, gate, w, stride, up, n, act + t, 1, o1, 0, rows, glu);
-        if (cpu::cpu_avx512_ok()) {
-            float* v1[1] = {vnni.data()};
-            run_mode(Mode::Avx512, gate, w, stride, up, n, act + t, 1, v1, 0, rows, glu);
-            if (std::memcmp(vnni.data(), ref[t].data(), rows * sizeof(float))) ++bad;
-        }
-    }
-    return bad;
-}
-
 int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited = false, bool softcap = false) {
     constexpr int T = 8;
-    const bool wide = mode == Mode::Avx512;
     const size_t stride = ggml_row_size(GGML_TYPE_NVFP4, n), up = stride * rows;
     std::vector<uint8_t> weights(up * (gate ? 2 : 1));
     std::mt19937 rng(42 + n + rows);
@@ -89,7 +77,7 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
                                              : (uint8_t) (0x20 + rng() % 24);
         for (int k = 4; k < 36; ++k) weights[i + k] = (uint8_t) rng();
     }
-    const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
+    const auto traits = traits_of(mode);
     const auto* q = traits(GGML_TYPE_Q8_0);
     const auto* dot = traits(GGML_TYPE_NVFP4);
     const auto* dw = ggml_get_type_traits(GGML_TYPE_NVFP4);
@@ -154,9 +142,6 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
             expected[t][r] = !gate ? da : softcap ? card_softcap(da, db) : da / (1 + std::exp(-da)) * db;
         }
     }
-    if (mode == Mode::Avx512Base)
-        bad += base_reference(gate, weights.data(), stride, up, n, act, T, ref, rows,
-                              softcap ? cpu::SwiGlu{0.f, kCapG, kCapU} : cpu::SwiGlu{lim});
     for (int nt = 1; nt <= T; ++nt) for (int offset = 0; offset + nt <= T; ++offset) {
         auto run = [&](int r0, int r1) {
             run_mode(mode, gate, weights.data(), stride, up, n, act + offset, nt, out, r0, r1,
@@ -200,8 +185,7 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
 // Zero inputs and quantizer-produced activation extremes (-127..+127) against extreme NVFP4 nibbles (0x7 = +6, 0xF = -6).
 int check_extremes(Mode mode) {
     constexpr int n = 128, rows = 9, T = 8;
-    const bool wide = mode == Mode::Avx512;
-    const auto traits = wide ? ggml_get_type_traits_cpu_avx512 : ggml_get_type_traits_cpu_avx2;
+    const auto traits = traits_of(mode);
     const auto* q = traits(GGML_TYPE_Q8_0);
     const auto* dot = traits(GGML_TYPE_NVFP4);
     const size_t stride = ggml_row_size(GGML_TYPE_NVFP4, n), up = stride * rows;
@@ -246,7 +230,6 @@ int check_extremes(Mode mode) {
                 ref[t][r] = gate ? (a / (1.f + std::exp(-a))) * b : a;
             }
         }
-        if (mode == Mode::Avx512Base) bad += base_reference(gate, weights.data(), stride, up, n, act, T, ref, rows, {});
         for (int nt = 1; nt <= T; ++nt) {
             run_mode(mode, gate, weights.data(), stride, up, n, act, nt, out, 0, rows);
             for (int t = 0; t < nt; ++t)
@@ -291,27 +274,12 @@ int check_native_softcap(int type) {
     }
     cpu::native_gu_rows(f, blob.data(), act, T, out, 0, rows);
     const auto dot = ggml_get_type_traits_cpu((ggml_type) type)->vec_dot;
-    // On AVX-512 without VNNI the NVFP4 rows are the AVX-512 build (cpu_avx512_base_ok), whose dots are ggml's AVX-512
-    // dot, while ggml_get_type_traits_cpu is the AVX2 one there: the dots come from that build's down rows (scale 1).
-    const bool base512 = type == GGML_TYPE_NVFP4 && !cpu::cpu_avx512_ok() && cpu::cpu_avx512_base_ok();
-    std::vector<std::vector<float>> gdot(T, std::vector<float>(rows)), udot(T, std::vector<float>(rows));
-    if (base512) {
-        float *gp[T], *up[T];
-        for (int t = 0; t < T; ++t) { gp[t] = gdot[t].data(); up[t] = udot[t].data(); }
-        cpu::nvfp4_512_down_rows_base(blob.data(), f.gu_row, n, 1.f, act, T, gp, 0, rows);
-        cpu::nvfp4_512_down_rows_base(blob.data() + f.up_off, f.up_row, n, 1.f, act, T, up, 0, rows);
-    }
     int bad = 0, bent = 0;
     for (int t = 0; t < T; ++t)
         for (int r = 0; r < rows; ++r) {
             float g = 0, u = 0;
-            if (base512) {
-                g = gdot[t][r];
-                u = udot[t][r];
-            } else {
-                dot(n, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, act[t], 0, 1);
-                dot(n, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, act[t], 0, 1);
-            }
+            dot(n, &g, 0, blob.data() + (size_t) r * f.gu_row, 0, act[t], 0, 1);
+            dot(n, &u, 0, blob.data() + f.up_off + (size_t) r * f.up_row, 0, act[t], 0, 1);
             if (f.tail) {
                 g *= sc[0];
                 u *= sc[1];
@@ -345,9 +313,8 @@ int main() {
         bad += check(5120, 24, true, false, m, true);   // the DeepSeek geometry with its SwiGLU limit
         bad += check(2560, 72, true, false, m, false, true);   // the Inkling geometry with its softcapped SwiGLU
         bad += check(2304, 40, false, false, m);
-        // the Qwen4-35B-A3B geometry (gate/up over 2048 values, down over 512): every mode against the same double
-        // reference, so the AVX2 builds and the AVX-512 rows agree to twice its tolerance
-        bad += check(2048, 96, true, false, m);
+        // Qwen4-35B-A3B's gate/up is 512 rows of 2048 values; its down rows take 512 values.
+        bad += check(2048, 512, true, false, m);
         bad += check(512, 130, false, false, m);
         bad += check_extremes(m);
     }

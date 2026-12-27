@@ -1,16 +1,21 @@
 name: release
 
-# A release gets one archive per platform, built from its tag and attached to it.
-# Create the release as a draft (`gh release create v0.7.2-ada.1 --draft`, with the tag already pushed):
-# the build starts when the draft is saved, and once both archives + SHA256SUMS.txt are attached the upload job
-# publishes it. workflow_dispatch rebuilds the archives of an existing release.
+# A release gets one archive per platform, built from its tag and attached to it. Create the release as a draft (`gh release create
+# vX.Y.Z --draft`, with the tag already pushed): the build starts when the draft is saved, and once the archives are attached the
+# last job publishes it, so nobody is told of a release whose files are not there yet, and starts the Discord announcement. A release
+# created already published still gets its archives, and is left as it is.
+# workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. v0.3.1).
+# Before the tag is pushed, run ci on the release commit (`gh workflow run ci.yml --ref main`, which builds and tests everything) and
+# wait for its ci-ok: this workflow builds the archives without tests, and a push to main can leave the commit untested.
+# Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`). A
+# publish by this workflow therefore starts the announcement itself (workflow_dispatch is the one trigger the token may use).
 on:
   release:
     types: [created]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach to (v0.7.2-ada.1)"
+        description: "Existing release tag to build and attach to (v0.3.1)"
         required: true
         type: string
 
@@ -26,7 +31,37 @@ env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
+  # A release whose changelog entry is not complete (tools/check_changelog.py) stops here, before anything is built: the
+  # Summary line and the required sections, and against the history since the previous release tag, a `## Contributors`
+  # that names every pull request author and an `## Upgrading` that names every removed flag. The entry is read at the
+  # tag; the checker is the workflow's own, so rebuilding an older release (workflow_dispatch from main) checks it by
+  # today's rules, which exempt the entries written before the Summary line.
+  changelog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0   # every tag and the commits between them
+          persist-credentials: false
+      - name: Changelog entry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "$TAG" == *-* ]]; then
+            echo "Skipping upstream vX.Y.Z changelog gate for fork tag $TAG"
+            exit 0
+          fi
+          mkdir "$RUNNER_TEMP/at-tag"
+          git archive "$TAG" docs/changelog | tar -x -C "$RUNNER_TEMP/at-tag"
+          python3 tools/check_changelog.py --release "$TAG" --history --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/at-tag/docs/changelog"
+
   build:
+    needs: changelog
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -34,6 +69,9 @@ jobs:
           - os: ubuntu-24.04
             platform: linux-x64
             cuda_arch: 86
+          - os: ubuntu-24.04
+            platform: linux-x64-sm80
+            cuda_arch: 80
           - os: windows-2022
             platform: windows-x64
             cuda_arch: 86
@@ -48,33 +86,57 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
+      # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
-          cache-key: ${{ matrix.os }}
+          cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+          cache-key: ${{ matrix.os }}-sm${{ matrix.cuda_arch }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
+      # the archive ships pyproject.toml and uv.lock, not an environment: the user's `uv sync` makes it;
+      # nor the build machine's CUDA folder as a RUNPATH: the user's loader finds cuBLAS
       - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DBASALT_MODELS=all
+          -DBASALT_PYTHON_ENV=OFF
+          -DBASALT_CUDA_RUNPATH=OFF
+          -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      # a release archive holds every model: the registrations the configure wrote are cmake/models.cmake's whole list
+      - name: Every model is in the build
         run: |
-          CCACHE_ARGS=""
-          if command -v ccache >/dev/null 2>&1; then
-            CCACHE_ARGS="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache"
+          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            exit 1
           fi
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=OFF \
-            -DBASALT_MODELS=all \
-            -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }} \
-            $CCACHE_ARGS
 
       - name: Build
         run: cmake --build build -j "$(nproc)"
 
       - name: Package
-        run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+        run: |
+          if [ "${{ matrix.platform }}" = "linux-x64-sm80" ] && ! grep -q "linux-x64-sm80" tools/package_release.py; then
+            python tools/package_release.py --tag "$TAG" --platform linux-x64 --out dist
+            mv "dist/basalt-${TAG}-linux-x64.tar.gz" "dist/basalt-${TAG}-linux-x64-sm80.tar.gz"
+          else
+            python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -99,10 +161,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cd dist
-          sha256sum basalt-* > SHA256SUMS.txt
-          ls -l
-          gh release upload "$TAG" * --clobber --repo "$GITHUB_REPOSITORY"
+          ls -l dist
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
       - name: Publish a draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

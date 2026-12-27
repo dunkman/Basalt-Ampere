@@ -35,6 +35,7 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
+                g.bf16_dense = o.bf16_dense;
                 K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
@@ -56,6 +57,7 @@ int model(Context& context) {
         // split's stages), before anything is sized there; a tier card's come with its experts, after its slots are sized
         std::vector<int> devices;
         if (*context.multi_gpu) devices = o.gpus.peers();   // (the cut comes later; every card runs a stage)
+        else if (context.tp != nullptr && context.tp->active) devices.push_back(context.tp->dev);
         devices.push_back(0);
         std::sort(devices.begin(), devices.end());
         devices.erase(std::unique(devices.begin(), devices.end()), devices.end());
@@ -85,23 +87,7 @@ int model(Context& context) {
     }
     // Tensors served from the source tensors are not also loaded into the weight arena.
     std::set<std::string> skip;
-    {
-        if (!basalt::core::NativeDense::served_names(o.native_shards, true, skip, err)) {
-            return fatal_start_error(err);
-        }
-        // the projections the pack holds as int8 copies are served from those (meta.dense_i8; an int8-only pack has
-        // no GGUF blocks for them)
-        if (const basalt::core::Json* di = context.model_file->meta().get("dense_i8"))
-            if (const basalt::core::Json* t = di->get("tensors"))
-                for (const auto& kv : t->members)
-                    if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
-        skip.insert("output.weight");
-        // a PLE key the dense index holds in BF16 stays in the arena
-        if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack_files, skip, err)) {
-            return fatal_start_error(err);
-        }
-        skip.insert("token_embd.weight");
-    }
+    if (!arena_skip(o.native_shards, context.model_file->meta(), pack_files, skip, err)) return fatal_start_error(err);
     std::vector<std::pair<int32_t, int32_t>> profile;
     double peer_hot_share = 0;   // the peer's share of the hot pairs the profile was reordered for (0: none)
     if (!o.expert_profile.empty()) {
@@ -150,6 +136,7 @@ int model(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
 
+    if (context.tp != nullptr && context.tp->active) context.tp->g_full = g;
     context.g = &g;
     context.K = &K;
     context.skip = &skip;

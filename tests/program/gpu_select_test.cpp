@@ -62,6 +62,20 @@ static std::string cards(const GpuChoice& c) {
 }
 
 int main() {
+    // --plan-reclaim-mib: CARD:MIB pairs by --gpu number, in bytes; the card each names, else 0
+    {
+        std::vector<GpuReclaim> r;
+        std::string err;
+        CHECK(parse_plan_reclaim("", r, err) && r.empty());
+        CHECK(parse_plan_reclaim(" 0:21504, 1:3100 ", r, err) && r.size() == 2);
+        CHECK(reclaim_of(r, 0) == 21504ull << 20 && reclaim_of(r, 1) == 3100ull << 20 && reclaim_of(r, 2) == 0);
+        CHECK(!parse_plan_reclaim("0:1,0:2", r, err));
+        CHECK_STR(err, "plan-reclaim-mib 0:1,0:2: GPU 0 is listed twice");
+        for (const char* bad : {"0", "0:", ":5", "0:-1", "a:1", "0:1,", "0:1x"}) {
+            CHECK(!parse_plan_reclaim(bad, r, err));
+            CHECK(err.find("expected CARD:MIB pairs like 0:21504,1:3100") != std::string::npos);
+        }
+    }
     // Parsing: a number, a list, all; any other word (the removed "auto" too) gets the one error.
     {
         const char* want = "gpu \"%s\": expected a card number like 0, a list like 0,1 (the first is the main card), or all; see docs/configuration/gpus.md";
@@ -112,6 +126,14 @@ int main() {
         // shares: normalized, in the order of gpu
         c = pick("0,1", v, "peer", "3,1");
         CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.75 && c.shares[1] == 0.25);
+        for (const char* ratio : {"6,2", "0.3,0.1", "3e0,1E+0", "+3,1", "3e-300,1e-300"})
+            CHECK(pick("0,1", v, "peer", ratio).shares == c.shares);
+        // 64 prompt layers put the first cut exactly at 45.5. Rounding the inputs separately lost one layer.
+        for (const char* ratio : {"91,37", "9.1,3.7", "910e-2,37e-1"}) {
+            const auto shares = pick("0,1", v, "peer", ratio).shares;
+            CHECK(shares.size() == 2 && shares[0] * 64 == 45.5 && shares[1] * 64 == 18.5);
+        }
+        CHECK(pick("0,1", v, "split", "1e308,1e308").shares == pick("0,1", v, "split", "1,1").shares);
         c = pick("1,0", v, "split", " 1 , 1 ");
         CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.5);
         c = pick("all", v, "tensor", "2.5,7.5");
@@ -135,6 +157,12 @@ int main() {
                   "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
                   "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
+        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen35", "", 0, 0, 0, "Qwen3.8-27B", "", "",
+                                "{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]}"),
+                  "{\"arch\":\"qwen35\",\"model\":\"Qwen3.8-27B\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+                  "\"lossy\":\"\",\"kv\":{\"supported\":[\"fp16\",\"k8v5\"],\"default\":\"fp16\",\"experimental\":[\"k8v5\"]},"
+                  "\"spec\":0,\"max_context\":0,\"devices\":\"\",\"cards\":[],\"mode\":\"\",\"shares\":[],"
+                  "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":0}");
         // every error text of the setting rules
         CHECK_STR(pick("0,1", v).error, "gpu 0,1 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
         CHECK_STR(pick("1,0", v).error, "gpu 1,0 names 2 cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
@@ -148,7 +176,8 @@ int main() {
         CHECK_STR(pick("", v, "", "3,1").error, "gpu-share: gpu names one card (gpu \"0\"); shares need two or more");
         CHECK_STR(pick("0,1", v, "peer", "3").error, "gpu-share \"3\": expected one positive number per card of gpu (2 cards), like 3,1");
         CHECK_STR(pick("0,1", v, "peer", "3,1,1").error, "gpu-share \"3,1,1\": expected one positive number per card of gpu (2 cards), like 3,1");
-        for (const char* bad : {"0,1", "-1,2", "a,b", "3,", ",1", "nan,1", "inf,1", "1 2"}) {
+        for (const char* bad : {"0,1", "-1,2", "a,b", "3,", ",1", "nan,1", "inf,1", "1 2", "1e,2", "1e999,2",
+                                "1e-999,1", "1e-308,1e308", "0x1,2", "++1,2"}) {
             char b[160];
             std::snprintf(b, sizeof b, "gpu-share \"%s\": expected one positive number per card of gpu (2 cards), like 3,1", bad);
             CHECK_STR(pick("0,1", v, "split", bad).error, b);
@@ -182,6 +211,10 @@ int main() {
         CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Qwen3.8-27B", dense),
                   "gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Hy4-flash", hy4), "gpu-mode tensor: Hy4-flash does not run it (not built); it runs peer");
+        // a model that runs no multi-card mode (Gemma 4) still names what it runs
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode split: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode peer: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode tensor: Gemma-4-31B does not run it; it runs on one card");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Inkling-2-Mini", GpuModes{0, 2, 0}), "gpu-mode peer: Inkling-2-Mini does not run it; it runs split");
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "peer"), "Hy4-flash", hy4),
                   "gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5");
@@ -205,6 +238,15 @@ int main() {
             CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ada), "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on " + kOurs + " cards");
         }
         CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ada), "");
+        // an sm_86 peer (a -DPEER_AMPERE=ON build) is refused by the same models; on a standalone sm_86 build it is
+        // this build's own arch, so every peer-capable model allows it
+        const std::vector<GpuCard> ampere = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "RTX 3090", 8, 6, 936, 24)};
+        if constexpr (basalt::core::kCudaCC == 86) {
+            CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "");
+        } else {
+            CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ampere), "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; Hy4-flash runs peer on " + kOurs + " cards");
+        }
+        CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ampere), "");
     }
     // The same cards with the slower one first.
     {
@@ -219,17 +261,15 @@ int main() {
                                         card(2, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(3, "RTX 5060 Ti", kOursMajor, kOursMinor, 448, 16)};
 #if defined(BASALT_PEER_AMPERE)
         CHECK_STR(pick("all", v, "peer").error, "");
-        CHECK_STR(cards(pick("all", v, "peer")), "0,1,2,3");
-        CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Hy4-flash", GpuModes{4, 0, 0}, v),
-                  "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; Hy4-flash runs peer on " + kOurs + " cards");
-        CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, v), "");
 #else
         CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer takes sm_86 in a -DPEER_AMPERE=ON build");
 #endif
         CHECK_STR(pick("0,2,3", v, "peer").error, "");
         CHECK_STR(cards(pick("3,2,0", v, "split")), "3,2,0");
-        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
-        CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+        CHECK_STR(pick("0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
+        CHECK_STR(pick("0,1", v, "tensor").error,
+                  "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_AMPERE=ON build)");
         GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
 #if defined(BASALT_PEER_AMPERE)
@@ -270,6 +310,29 @@ int main() {
         CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
         CHECK_STR(cards(pick("all", v, "peer")), "0,1");
     }
+    // A data-centre Ampere card (sm_80): accepted as main on sm_80 builds, as peer with PEER_AMPERE, rejected otherwise.
+    if constexpr (basalt::core::kCudaCC != 80) {
+        const std::vector<GpuCard> v = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40)};
+        CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
+        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (A100-PCIE-40GB) is sm_80; the main card must be " + kOurs);
+        CHECK_STR(pick("0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (A100-PCIE-40GB) is sm_80; split and tensor run on " + kOurs +
+                      " cards (peer takes sm_80 in a -DPEER_AMPERE=ON build)");
+#if defined(BASALT_PEER_AMPERE)
+        CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
+#else
+        CHECK_STR(pick("0,1", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
+        CHECK_STR(pick("all", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (A100-PCIE-40GB) is sm_80; peer takes sm_80 in a -DPEER_AMPERE=ON build");
+#endif
+    } else {
+        const std::vector<GpuCard> v = {card(0, "A100-SXM4-80GB", 8, 0, 2039, 80), card(1, "A100-PCIE-40GB", 8, 0, 1555, 40)};
+        CHECK_STR(cards(pick("1,0", v, "peer")), "1,0");
+        CHECK_STR(cards(pick("0,1", v, "split")), "0,1");
+        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
+    }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.
     {
         const std::vector<GpuCard> v = {card(0, "RTX 5080 Laptop GPU", kOursMajor, kOursMinor, 896, 16), card(1, "RTX 5090", kOursMajor, kOursMinor, 1792, 32)};
@@ -290,6 +353,27 @@ int main() {
         CHECK_STR(pick("all", v, "peer").error, "gpu all: " + other_desc + "; the main card must be " + kOurs);
         CHECK_STR(cards(pick("1", v)), "1");
     }
+    // The other Blackwell as the first card: the refusal names the package that runs it; any other card keeps the plain text.
+    {
+        const std::string integrated = "sm_121, an integrated Blackwell: this build is for sm_120 (discrete cards); use the arm64 package "
+                                       "(basalt-vX.Y.Z-linux-arm64 or -windows-arm64)";
+        const std::string discrete = "sm_120, a discrete Blackwell: this build is for sm_121 (integrated Blackwell); use the x64 package "
+                                     "(basalt-vX.Y.Z-linux-x64 or -windows-x64)";
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 1, 120), integrated);
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 0, 121), discrete);
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 0, 120), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(12, 1, 121), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(8, 9, 120), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(8, 9, 121), "");
+        CHECK_STR(basalt::core::cuda_cc_package_hint(10, 0, 120), "");
+        if constexpr (basalt::core::kCudaCC >= 120) {
+            const std::vector<GpuCard> v = {card(0, "RTX Spark N1X", 12, 1 - kOursMinor, 273, 128), card(1, "RTX 5090", 12, kOursMinor, 1792, 32)};
+            const std::string other = kOursMinor == 0 ? integrated : discrete;
+            CHECK_STR(pick("", v).error, "gpu 0: GPU 0 (RTX Spark N1X) is " + other);
+            CHECK_STR(pick("0,1", v, "peer").error, "gpu 0,1: GPU 0 (RTX Spark N1X) is " + other);
+            CHECK_STR(cards(pick("1", v)), "1");
+        }
+    }
     // No card list (no management library, no CUDA_VISIBLE_DEVICES): numbers pass, all cannot run.
     {
         const std::vector<GpuCard> none;
@@ -309,7 +393,7 @@ int main() {
         if (v.size() == 2) {
             CHECK_STR(v[0].token, "1");
             CHECK_STR(v[1].token, "0");
-            apply_gpus(v, {1});
+            apply_gpus(v, pick("1", v).cards);
             const char* now = std::getenv("CUDA_VISIBLE_DEVICES");
             CHECK_STR(now ? now : "", "0");
             const char* order = std::getenv("CUDA_DEVICE_ORDER");

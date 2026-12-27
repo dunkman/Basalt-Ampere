@@ -6,6 +6,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include <algorithm>
 #include <string>
 
 namespace basalt::core {
@@ -34,12 +35,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
     if (!inputs()) return false;
-    fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
+    fuse_head_gr = (v_.le_ == g.n_layers) &&
+                   ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
                    !cvec().covers(g.n_layers - 1) &&
                    !(loop_adapter().loaded() && loop_adapter().step(step_hi - 1).is_core_end);
     const auto& la = loop_adapter();
     const bool looped = la.loaded();
-    cur_pending = false;
+    // a later stage of a layer split starts with the write the stage before it handed over (inputs())
+    cur_pending = step_lo > 0 && !cvec().covers(step_lo - 1);
     for (int64_t step = step_lo; step < step_hi; ++step) {
         if (looped) {
             const auto& st = la.step(step);

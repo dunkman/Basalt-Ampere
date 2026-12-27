@@ -32,11 +32,12 @@ public:
     /// figure the cache is sized from.
     static bool prepare_handle(std::string& err);
 
-    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once on a thread of their
-    /// own over zeroed memory when the device has headroom for the temporary buffers and no other warm-up is in flight:
-    /// cuBLAS loads the kernel it picks for a new row count on its first launch (ten-odd milliseconds), which a chunk's
-    /// last, shorter sub-batch would otherwise pay with the GPU idle.  When VRAM is tight, the prompt path loads the
-    /// kernel in its own buffers instead of oversubscribing device memory.  The call returns at once.
+    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once over zeroed memory
+    /// on the calling thread when the device has headroom for the temporary buffers: cuBLAS loads the kernel it picks
+    /// for a new row count on its first launch (ten-odd milliseconds), which a chunk's last, shorter sub-batch would
+    /// otherwise pay with the GPU idle.  When VRAM is tight, the prompt path loads the kernel in its own buffers
+    /// instead of oversubscribing device memory.  The call blocks until the warm-up is done; each row count warms once
+    /// per engine lifetime.
     static void warm_ple_products(int64_t rows);
 
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).
@@ -76,10 +77,13 @@ public:
     /// projections as native GGUF blocks.
     void bind_native(float* buf, int64_t elems) { nat_ = buf; nat_elems_ = elems; }
     /// `native`, the rows leaving as BF16 (the FP32 product rounded once, as the int8 products' StoreBF16 epilogue rounds
-    /// theirs) at row stride ldy (0: N): W dequantized once, the tokens run against it as many at a time as the bound
-    /// buffer holds; a token's rows do not depend on how many share the product.
+    /// theirs) at row stride ldy (0: N). Aligned Q6_K CUTLASS products write BF16 directly for the whole chunk.
+    /// The portable product processes as many tokens at a time as the bound FP32 buffer holds.
     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy = 0);
+    /// `native_bf16` for a resident BF16 matrix (a pack that keeps a projection there): Y[T, N] BF16 rows = X[T, K]
+    /// (BF16) . W[N, K]^T (BF16), the FP32 product rounded once; a token's rows do not depend on how many share it.
+    void bf16_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
 
     /// One Q8_0 output of `q8_multi`: ggml blocks [N][K / 32], Y rows ldy apart (0: N), FP32 or (StoreBF16) BF16.
     struct Q8Out {
@@ -151,8 +155,6 @@ private:
 
 
 
-/// The BF16 rows of `n` values as FP16 (exact where the value is in FP16's range), in place when in == out.
-void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream);
 /// fp16(silu(g) * u), saturated, of `rows` rows of `width` BF16 values (out may be g or u).
 void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream);
 

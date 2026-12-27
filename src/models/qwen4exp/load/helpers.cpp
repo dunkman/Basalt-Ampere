@@ -31,6 +31,22 @@ void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::
     for (const auto& st : stages) add(st->ss);
 }
 
+bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
+                std::set<std::string>& skip, std::string& err) {
+    if (!basalt::core::NativeDense::served_names(shards, true, skip, err)) return false;
+    // the projections the pack holds as int8 copies are served from those (meta.dense_i8; an int8-only pack has no GGUF
+    // blocks for them)
+    if (const basalt::core::Json* di = meta.get("dense_i8"))
+        if (const basalt::core::Json* t = di->get("tensors"))
+            for (const auto& kv : t->members)
+                if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
+    skip.insert("output.weight");
+    // a PLE key the dense index holds in BF16 stays in the arena
+    if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack, skip, err)) return false;
+    skip.insert("token_embd.weight");
+    return true;
+}
+
 // " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 std::string vram_free_note() {
     (void) cudaGetLastError();
@@ -91,11 +107,13 @@ int adapt_swaps_for_gbps(double gbps, int base, int floor) {
 // The chunk size from which one card streams every expert, for a link measured at `gbps`.  Streaming them all costs
 // one pass of the non-resident experts over the link and leaves the CPU pool idle; a routed chunk moves only the
 // share the pool does not take, and the pool's time grows with the chunk.  The crossover therefore moves up as the
-// link slows: `base` from 50 GB/s up, below that in inverse proportion to the bandwidth, in steps of 1024 tokens,
-// at most `cap`.
+// link slows: `base` from the full rate up, below that in inverse proportion to the bandwidth, in steps of 1024
+// tokens, at most `cap`.  The full rate is 30 GB/s for links from 10 GB/s up; slower links, where 30 has not been
+// measured, take 50.
 int64_t stream_all_min_for_gbps(double gbps, int64_t base, int64_t cap) {
-    if (gbps <= 0.0 || gbps >= 50.0) return base;
-    const int64_t t = (int64_t) std::ceil((double) base * 50.0 / gbps / 1024.0) * 1024;
+    const double full = gbps >= 10.0 ? 30.0 : 50.0;
+    if (gbps <= 0.0 || gbps >= full) return base;
+    const int64_t t = (int64_t) std::ceil((double) base * full / gbps / 1024.0) * 1024;
     return std::clamp<int64_t>(t, base, cap);
 }
 

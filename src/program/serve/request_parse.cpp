@@ -10,7 +10,10 @@ namespace basalt::program::serve {
 
 Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
-    runtime_.ram_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        runtime_.ram_stop_reason.clear();
+    }
     runtime_.ram_trim_ms.store(-1);   // each request gets its own trim and grace window at RamLevel::Critical
     runtime_.err.clear();
     if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
@@ -56,14 +59,19 @@ Flow Request::parse() {
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
-    // the chunk teacher-forced through verify windows of T tokens, every token committed
+    // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
+    // the same tokens through the same windows without scoring or writing rows (a timing mode); ppl_force=1
+    // drafts and sizes the windows as decoding does and judges the drafts against the chunk's tokens, so every
+    // drafting rule writes the same text (a timing mode for drafting, rows not scored)
     req_ppl = -1;
     req_ppl_t = 3;
+    req_ppl_score = 1;
+    req_ppl_force = 0;
     // score=N [score_top=K]: the ids are a token stream scored from position N on (basalt/program/ppl_gate.hpp)
     req_score = -1;
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
-    req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -84,7 +92,8 @@ Flow Request::parse() {
                 if (val == "off") req_script_filter = basalt::program::CommonOptions::ScriptFilter::off;
                 else if (val == "auto") req_script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
                 else if (val == "ban-cjk") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
-                else { std::printf("ERR script_filter: expected off, auto, or ban-cjk\n"); return Flow::next; }
+                else if (val == "ban-latin") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_latin;
+                else { std::printf("ERR script_filter: expected off, auto, ban-cjk or ban-latin\n"); return Flow::next; }
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
@@ -124,6 +133,8 @@ Flow Request::parse() {
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "ppl_score") req_ppl_score = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "ppl_force") req_ppl_force = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
             // unknown keys are skipped: the ids start at the first token without '='
@@ -189,7 +200,8 @@ Flow Request::parse() {
 
     if (geni && endp != nullptr) {
         while (*endp == ' ') ++endp;
-        char* gap = std::strchr(endp, ' ');
+        // the path may contain spaces; the ids after it are one comma-separated token, so the last space separates them
+        char* gap = std::strrchr(endp, ' ');
         if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
     }
 
@@ -210,7 +222,8 @@ Flow Request::parse() {
         } else if (*endp == '#') {   // a prompt held by handle, then the ids this request adds after it
             char* after = nullptr;
             std::lock_guard<std::mutex> lk(runtime_.gent_mu);
-            const auto it = runtime_.prompts.find(std::strtoull(endp + 1, &after, 10));
+            held_handle = std::strtoull(endp + 1, &after, 10);
+            const auto it = runtime_.prompts.find(held_handle);
             if (it == runtime_.prompts.end()) {
                 pe = "the held prompt is gone";
             } else {
@@ -261,7 +274,7 @@ Flow Request::parse() {
         basalt::log::warn("basalt grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
     size_t sg_start = ids.size() > 512 ? ids.size() - 512 : 0;
-    uint16_t sys_scripts = 0;
+    uint16_t extra_scripts = 0;
     if (runtime_.o.turn_token >= 0) {
         for (size_t i = ids.size(); i-- > 0;) {
             if (ids[i] != runtime_.o.turn_token) continue;
@@ -270,6 +283,10 @@ Flow Request::parse() {
                 (runtime_.o.system_role_token >= 0 && next == runtime_.o.system_role_token))
                 continue;
             sg_start = i;
+            if (req_script_filter == CommonOptions::ScriptFilter::auto_mode && runtime_.script_vocab) {
+                extra_scripts = translation_script(ids.data() + i + 1, ids.size() - i - 1, runtime_.o.reply_role_token >= 0,
+                                                   [&](int32_t id) { return runtime_.token_bytes(id); });
+            }
             break;
         }
         if (runtime_.o.system_role_token >= 0 && runtime_.script_vocab) {
@@ -279,12 +296,12 @@ Flow Request::parse() {
                 for (size_t j = i + 2; j < ids.size(); ++j) {
                     if (ids[j] == runtime_.o.turn_token) { sys_end = j; break; }
                 }
-                sys_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
+                extra_scripts |= runtime_.script_vocab->prompt_scripts(ids.data() + i, sys_end - i);
             }
         }
     }
     script_guard.begin(req_script_filter, runtime_.script_vocab.get(), ids.data() + sg_start, ids.size() - sg_start,
-                       sys_scripts);
+                       extra_scripts);
 
     grammar_resamples = 0;
     grammar_dead = false;
