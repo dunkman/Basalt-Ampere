@@ -164,10 +164,6 @@ public:
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
-    /// Bounded scratch for the below-sm_89 GDP gate and its output product, in row slices.
-    float* gdp_norm_rows() { return gdp_norm_; }
-    void* gdp_norm_codes() { return gdp_codes_; }
-    int gdp_norm_row_cap() const { return gdp_norm_cap_; }
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp).  On sm_89+ x is null
     /// and H goes from the up product's epilogue to MXFP8 planes; below sm_89 x is the FP32 input and H stays in FP32
     /// (both products expand to BF16 and use cuBLAS).
@@ -241,11 +237,6 @@ private:
     void dense_f16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     void dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     uint16_t *dense_x_ = nullptr, *dense_w_ = nullptr;
-    // The GDP gate needs FP32 rows and q8_1 codes below sm_89.  These are separate from the shared prompt work layout:
-    // its xa/go/update aliases are live for other products in the merged upstream layout.
-    float* gdp_norm_ = nullptr;
-    void* gdp_codes_ = nullptr;
-    int gdp_norm_cap_ = 0;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of the experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;

@@ -894,7 +894,7 @@ void run_microbenches(cudaStream_t st) {
 
 // Prompt attention uses one row kernel for every launch width: row 0 alone and inside a 17-row group must match bitwise.
 void test_attend_prompt_row_independence(cudaStream_t st) {
-    constexpr int kH = 16, kTop = 64, kKeys = 128, kRows = 17;
+    constexpr int kH = 16, kTop = 96, kKeys = 128, kRows = 17;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t width = (int64_t) kH * kSdsaHeadDim;
     const auto k_in = rnd((size_t) kKeys * kSdsaHeadDim, -1.f, 1.f, 1101);

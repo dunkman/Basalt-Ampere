@@ -48,7 +48,6 @@ constexpr int kTypeMxfp4 = 39;
 // the dense MLP's FP32 H are held between the two products.
 constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
 constexpr int64_t kInt8Rows = 8192;
-constexpr int64_t kGdpRows = 4096;   // bounded FP32/q8_1 rows for the below-sm_89 GDP gate
 constexpr int64_t kDenseBytes = 128ll << 20;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
@@ -75,10 +74,6 @@ size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     const size_t copy = (size_t) rows * g.n_latent * sizeof(float);   // experts(): the latents as they are
     return share ? std::max({dense, latent, bf, copy}) : dense + latent + bf;
 }
-
-int64_t gdp_row_cap(int rows) { return std::min<int64_t>(rows, kGdpRows); }
-size_t gdp_norm_bytes(int rows, int64_t cols) { return (size_t) rows * cols * sizeof(float); }
-size_t gdp_codes_bytes(int rows, int64_t cols) { return (size_t) rows * (cols / 32) * 36; }
 
 }  // namespace
 
@@ -197,8 +192,6 @@ uint64_t buffer_bytes_for(const Geometry& g, int64_t context, int rows, bool int
     if (kPreSm89) {
         sum += (uint64_t) (std::min<int64_t>(R, kInt8Rows) * std::max(g.n_ff, g.n_ff_exp)) * 4;   // mlp's H
         sum += 2 * (uint64_t) kDenseBytes;
-        const int gdp_rows = (int) gdp_row_cap((int) R);
-        sum += gdp_norm_bytes(gdp_rows, g.gdp.out_cols()) + gdp_codes_bytes(gdp_rows, g.gdp.out_cols());
     }
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
@@ -280,10 +273,6 @@ cudaError_t PromptPath::alloc_all(int n) {
         }
         h_ = (float*) a((size_t) (std::min<int64_t>(R, kInt8Rows) * std::max(g.n_ff, g.n_ff_exp)) * 4);
         dense_x_ = (uint16_t*) a((size_t) kDenseBytes), dense_w_ = (uint16_t*) a((size_t) kDenseBytes);
-        gdp_norm_cap_ = (int) gdp_row_cap((int) R);
-        const int64_t gdp_cols = g.gdp.out_cols();
-        gdp_norm_ = (float*) a(gdp_norm_bytes(gdp_norm_cap_, gdp_cols));
-        gdp_codes_ = a(gdp_codes_bytes(gdp_norm_cap_, gdp_cols));
     }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -317,7 +306,6 @@ void PromptPath::free_all() {
     xq_int8_ = xq_h_ = nullptr;
     h_ = nullptr;
     dense_x_ = dense_w_ = nullptr;
-    gdp_norm_ = nullptr, gdp_codes_ = nullptr, gdp_norm_cap_ = 0;
     chunks_.clear();
     pass_eb_ = ExpertBufs{};
     pass_xq_ = nullptr;
