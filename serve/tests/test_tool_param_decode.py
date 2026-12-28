@@ -125,6 +125,47 @@ class LiteralParameterClosers(unittest.TestCase):
                     self.assertFalse([e for e in events if e.kind == "content" and e.text.strip()])
 
 
+class MisspelledParameterTags(unittest.TestCase):
+    SCHEMA = {"name": "get_file_contents", "parameters": {"type": "object", "properties": {
+        "owner": {"type": "string"}, "repo": {"type": "string"}, "path": {"type": "string"},
+        "start_line": {"type": "number"}}, "required": ["owner", "repo"]}}
+
+    @staticmethod
+    def body(tag, first="<parameter=owner>\nexample-org\n</parameter>\n"):
+        return (f"<function=get_file_contents>\n{first}{tag}\ndocs/README.md\n</parameter>\n"
+                "<parameter=repo>\nexample-repo\n</parameter>\n</function>")
+
+    def test_the_call_is_refused(self):
+        # the tag and its value went into the parameter before it, and the call looked whole (#135)
+        for tag in ("<parameter path>", "<parameter/path>", '<parameter"path>', "<parameter 'path'>", "<parameter  path >"):
+            for first in ("<parameter=owner>\nexample-org\n</parameter>\n", "<parameter=owner>\nexample-org</parameter>",
+                          "<parameter=start_line>\n3\n</parameter>\n"):
+                with self.subTest(tag=tag, first=first), self.assertRaisesRegex(ValueError, "malformed tool call"):
+                    parse_tool_call(self.body(tag, first), self.SCHEMA)
+
+    def test_the_output_has_no_call(self):
+        text = "<tool_call>\n" + self.body("<parameter path>") + "\n</tool_call>"
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                p = OutputParser(thinking=False, tools=[self.SCHEMA])
+                events = [e for i in range(0, len(text), step) for e in p.feed(text[i:i + step])] + p.finish()
+                self.assertFalse([e for e in events if e.kind == "tool_call"])
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), text)
+
+    def test_xml_text_stays_in_the_value(self):
+        for value in ('<parameter name="a">1</parameter>\n<parameter name="b">2</parameter>', "a</parameter>\n<parameter/>",
+                      "a</parameter>\n<parameter>b", "a</parameter>\n<parameters x>", "a <parameter path> b"):
+            body = f"<function=get_file_contents>\n<parameter=owner>\n{value}\n</parameter>\n</function>"
+            text = "<tool_call>\n" + body + "\n</tool_call>"
+            self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, {"owner": value})
+            for step in (1, 7, len(text)):
+                with self.subTest(value=value, step=step):
+                    p = OutputParser(thinking=False, tools=[self.SCHEMA], stream_tools=True)
+                    events = [e for i in range(0, len(text), step) for e in p.feed(text[i:i + step])] + p.finish()
+                    self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"owner": value})
+                    self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{"owner": value}])
+
+
 BARE = {"name": "log_visit", "parameters": {"type": "object", "properties": {
     "day": {"anyOf": [{"type": "number"}, {"type": "string"}]},
     "listed": {"type": ["number", "string"]},

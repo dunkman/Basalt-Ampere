@@ -36,6 +36,10 @@ _PARAM_GAP = " \t\r\n\v\f"
 FUNC_END = "</function>"
 PARAM_START = "<parameter="
 FUNC_START = "<function="
+# The next parameter with its `=` misspelled: `<parameter path>`, `<parameter/path>`, `<parameter"path>`. No XML element
+# is written like this, so behind a close it is never a value's text. _PART matches one that is still arriving.
+_MISSPELLED_PARAM = re.compile(r"""<parameter[ \t/"']+[\w.\-]+["']?[ \t]*>""")
+_MISSPELLED_PARAM_PART = re.compile(r"""<parameter[ \t/"']+(?:[\w.\-]+["']?[ \t]*)?\Z""")
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
 _DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
 _QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
@@ -102,7 +106,10 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                 tail = after[len(FUNC_END):].lstrip()
                 # the </tool_call> may still be arriving: what follows it decides
                 candidate = -2 if not final and (not tail or close.startswith(tail)) else at
-        elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
+        elif _MISSPELLED_PARAM.match(after):
+            candidate = at                          # the value ends here; parse_tool_call refuses the call
+        elif (not after or PARAM_START.startswith(after) or FUNC_END.startswith(after)
+              or _MISSPELLED_PARAM_PART.match(after)):
             candidate = at if final else -2
         if candidate != -1:
             if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
@@ -432,7 +439,8 @@ def _tool_properties(tool: dict | None) -> dict:
 
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
-    (without a schema: when they parse as JSON objects, arrays, numbers or booleans)."""
+    (without a schema: when they parse as JSON objects, arrays, numbers or booleans). A parameter whose tag is misspelled
+    is a ValueError: its value would be lost, or end up in the parameter before it."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -453,6 +461,9 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         end = end if end < len(rest) else -1
         value = rest[:end] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""
+        misspelled = _MISSPELLED_PARAM.match(rest.lstrip(_PARAM_GAP))
+        if misspelled:
+            raise ValueError("malformed tool call: " + misspelled.group()[:80])
         if value.startswith("\n"):
             value = value[1:]
         if value.endswith("\n"):

@@ -39,6 +39,9 @@ std::string join_alts(const std::vector<std::string>& v, const std::string& sep)
 
 const std::string kWhitespace = " \t\r\n";
 
+// The attributes an XML `<parameter ...>` element may start with where a value's text goes on after a closing tag.
+const std::vector<std::string> kXmlAttributes = {"class", "id", "key", "name", "ref", "type", "value"};
+
 void add_leading_step(std::vector<std::string>& lead, std::vector<std::string>& brace, const std::string& prefix,
                       const std::string& ch, size_t next) {
     const std::string lit = gbnf_format_literal(ch);
@@ -104,8 +107,12 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
 // node; the move that would complete a tag is the one refused. The text may not end in a state reached by one of
 // `no_end`. For the Qwen form the tags are the sequences that really end a value, so a value may hold a literal
 // closing tag (an XML file, code that prints the tag), the way the output parser reads it.
+// `stem`: the parameter tag without its '=' ("<parameter"). A model that misspells the '=' of the next parameter
+// (`<parameter path>`, `<parameter/path>`, `<parameter"path>`) must not have the tag taken as text of this value, so
+// after a close the stem goes on only as XML does: an attribute, `/>`, `>` or a longer element name.
 std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>& tags, const std::string& prefix,
-                              const std::vector<std::string>& no_end, bool reserve_object, const std::string& close) {
+                              const std::vector<std::string>& no_end, bool reserve_object, const std::string& close,
+                              const std::string& stem) {
     std::vector<std::map<std::string, int>> go(1);
     std::vector<bool> term(1, false);
     std::set<std::string> alpha;
@@ -128,6 +135,7 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
     }
     const std::string close_whitespace = " \t\r\n\v\f";
     for (char ch : close_whitespace) alpha.insert(std::string(1, ch));
+    if (!stem.empty()) alpha.insert({"\"", "'", "/"});
     const size_t n = go.size();
     std::vector<int> fail(n, 0);
     std::vector<std::map<std::string, int>> delta(n);
@@ -165,6 +173,42 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
             delta[(size_t) padded][std::string(1, ch)] = padded;
         }
     }
+    // The states after the stem, numbered past the trie's. Each lists every move it has; any other character is refused.
+    constexpr int kRefused = -1;
+    std::vector<std::map<std::string, int>> after_stem;
+    if (!stem.empty()) {
+        const auto add_state = [&] {
+            after_stem.emplace_back();
+            return (int) (n + after_stem.size() - 1);
+        };
+        const auto moves = [&](int s) -> std::map<std::string, int>& { return after_stem[(size_t) s - n]; };
+        const int slash = add_state(), space = add_state(), equals = add_state();
+        moves(slash)[">"] = 0;
+        moves(equals)["="] = 0;
+        for (const char* ws : {" ", "\t"}) {
+            moves(space)[ws] = space;
+            moves(equals)[ws] = equals;
+        }
+        for (const std::string& attribute : kXmlAttributes) {
+            int s = space;
+            for (char ch : attribute) {
+                const std::string key(1, ch);
+                if (!moves(s).count(key)) {
+                    const int next = add_state();
+                    moves(s)[key] = next;
+                }
+                s = moves(s).at(key);
+            }
+            moves(s)["="] = 0;
+            for (const char* ws : {" ", "\t"}) moves(s)[ws] = equals;
+        }
+        for (const std::string& before : {close, close + "\n", "\n" + close + "\n"}) {
+            auto& next = delta[(size_t) state_of(before + stem)];
+            next["\""] = next["'"] = kRefused;
+            next["/"] = slash;
+            next[" "] = next["\t"] = space;
+        }
+    }
     std::string excluded;
     for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
     // the value is always followed by its close, so a text ending in a `no_end` sequence would read the close twice
@@ -182,7 +226,7 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
         std::vector<std::string> alts, lead, brace;
         for (const std::string& a : alpha) {
             const int t = delta[s][a];
-            if (term[(size_t) t]) continue;
+            if (t == kRefused || ((size_t) t < n && term[(size_t) t])) continue;
             alts.push_back(gbnf_format_literal(a) + " " + prefix + std::to_string(t));
             if (reserve_object) add_leading_step(lead, brace, prefix, a, (size_t) t);
         }
@@ -190,6 +234,15 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
         if (!nonfinal[s]) alts.push_back("\"\"");
         c.add_rule(prefix + std::to_string(s), join_alts(alts, " | "));
         if (reserve_object) add_leading_rule(c, lead, brace, prefix, alpha, excluded, s, !nonfinal[s]);
+    }
+    for (size_t i = 0; i < after_stem.size(); ++i) {
+        const std::string id = std::to_string(n + i);
+        std::vector<std::string> alts;
+        for (const auto& [ch, t] : after_stem[i]) alts.push_back(gbnf_format_literal(ch) + " " + prefix + std::to_string(t));
+        c.add_rule(prefix + id, join_alts(alts, " | "));
+        // the stem is not whitespace, so a value's leading rules never get here; they only name these states
+        if (reserve_object)
+            for (const char* kind : {"lead-", "brace-"}) c.add_rule(prefix + kind + id, prefix + id);
     }
     return prefix + (reserve_object ? "lead-0" : "0");
 }
@@ -212,7 +265,8 @@ std::string free_text_rule(SchemaConverter& c, const std::string& text_end, cons
     }
     const std::vector<std::string> no_end = strict ? std::vector<std::string>{nl_close.substr(0, nl_close.size() - 1)} :
                                                     std::vector<std::string>{};
-    return add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object, text_end);
+    const std::string stem = param_open.size() > 1 && param_open.back() == '=' ? param_open.substr(0, param_open.size() - 1) : "";
+    return add_free_text_any(c, tags, strict ? "free-text-s-" : "free-text-x-", no_end, reserve_object, text_end, stem);
 }
 
 }  // namespace basalt::program::grammar

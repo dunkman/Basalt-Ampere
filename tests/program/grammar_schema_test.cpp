@@ -217,6 +217,23 @@ static void test_tools() {
     CHECK(!pre(g, head + "<parameter=city>\na</parameter><parameter=nope>"));
     CHECK(!pre(g, head + "<parameter=city>\na</parameter> \t\n<parameter=nope>"));
     CHECK(call_ok(g, head + "<parameter=city>\na</parameter> \t\nb\n</parameter>\n" + metric + "</function>\n</tool_call>"));
+    // a next parameter with its '=' misspelled is not the value's text, and is refused where it goes wrong (#135)
+    for (const std::string& first : {std::string(), metric}) {   // with and without a required parameter still to come
+        const std::string value = head + first + "<parameter=city>\nParis";
+        const std::string rest = first.empty() ? metric : std::string();
+        for (const char* close : {"\n</parameter>\n", "</parameter>", "</parameter>\n", "</parameter> \t\n"}) {
+            for (const char* bad : {"<parameter m", "<parameter  days", "<parameter\tunit", "<parameter/m", "<parameter\"", "<parameter'",
+                                    "<parameter name>", "<parameter names", "<parameter n=", "<parameter / "})
+                CHECK(!pre(g, value + close + bad));
+            // XML text goes on
+            for (const char* xml : {"<parameter name=\"a\">1", "<parameter  type = 'b'/>", "<parameter/>", "<parameter>", "<parameters x>",
+                                    "<parameter-list a>", "<param path>", "<parameter\nx>"})
+                CHECK(call_ok(g, value + close + xml + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));
+        }
+        CHECK(pre(g, value + "\n</parameter>\n" + (first.empty() ? "<parameter=metric>" : "<parameter=days>")));
+        // without a close before it the tag is text
+        CHECK(call_ok(g, value + " <parameter path>\n</parameter>\n" + rest + "</function>\n</tool_call>"));
+    }
     // a boolean must be JSON
     CHECK(!pre(g, head + city + "<parameter=metric>\nTrue"));
     CHECK(!pre(g, head + city + "<parameter=metric>\nyes"));
@@ -381,6 +398,8 @@ static void test_text_unions() {
         CHECK(!pre(either, head + "a</parameter>\n<parameter=q>"));
         CHECK(!pre(either, head + "{draft}</parameter>\n<parameter=q>"));
         CHECK(!pre(either, head + "{</parameter>\n<parameter=q>"));
+        CHECK(!pre(either, head + "{</parameter>\n<parameter q"));
+        CHECK(call_ok(either, head + "{</parameter>\n<parameter name=\"q\">" + tail));
         CHECK(!pre(either, head + "{\n</parameter>\n<parameter=q>"));
     }
     auto object_ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/obj"}]}},
