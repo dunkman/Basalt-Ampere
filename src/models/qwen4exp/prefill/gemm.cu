@@ -361,7 +361,7 @@ bool Gemm::prepare_handle(std::string& err) {
     // The prompt path's kernel files, and cuBLAS's products at the prompt's shapes, now, on zeroed memory of its own:
     // each loads its kernels on the first launch (milliseconds to tens of milliseconds each, cuBLAS's heuristics too),
     // which would otherwise stall the first prompt.  The thin products (N <= 256) are our own kernel; cuBLAS keeps the
-    // FP16 native projections (below sm_90 the wide ones run on f16_gemm) and the PLE block's key and value products (BF16,
+    // FP16 native projections (on sm_89 the wide ones run on f16_gemm) and the PLE block's key and value products (BF16,
     // at the chunk sizes of the list below).
     warm_prompt_kernels();
     f16::warm();

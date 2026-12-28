@@ -11,7 +11,7 @@
 #include <mutex>
 
 namespace basalt::prefill::f16 {
-#if BASALT_CUDA_CC < 90
+#if BASALT_CUDA_CC == 89
 namespace {
 
 // A block: Bt tokens x kBr rows of W over the whole K in steps of kBk, two cp.async stages; a warp 64 tokens x 64 rows.
@@ -260,11 +260,12 @@ void gemm(const uint16_t* X, const uint16_t* W, void* Y, Out out, int64_t T, int
     }
 }
 
-#else   // later cards add FP32 as fast: no kernel is built
+#else   // cuBLAS is faster on sm_86 at every shape of the test's --bench, sm_90 and later add FP32 as fast, sm_80 is
+        // not measured: no kernel is built
 bool supported(const uint16_t*, const uint16_t*, const void*, Out, int64_t, int64_t, int64_t, int64_t) { return false; }
 void warm() {}
 void gemm(const uint16_t*, const uint16_t*, void*, Out, int64_t, int64_t, int64_t, int64_t, void*, bool) {
-    basalt::log::error("basalt", "prefill f16 gemm: not built from sm_90 up");
+    basalt::log::error("basalt", "prefill f16 gemm: built for sm_89 only");
     std::exit(1);
 }
 #endif
