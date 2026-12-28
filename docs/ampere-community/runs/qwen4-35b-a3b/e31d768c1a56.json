@@ -1,0 +1,38 @@
+{
+  "submitter": "dunkman",
+  "date": "2026-12-28",
+  "commit": "5eb1fca75b",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 400,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.7,
+      "sm_mhz": 2010,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "13th Gen Intel Core i7-13700, 16 cores",
+  "ram_gbps": 80.4,
+  "os": "Linux",
+  "quant": "STQ_P1_N64",
+  "kv": "int8",
+  "prefill_16k_tps": 3490.5,
+  "prefill_64k_tps": 6462.2,
+  "decode_tps": 439.3,
+  "decode_conv_tps": 279.6,
+  "decode_struct_tps": 562.1,
+  "decode_prose_tps": 221.6,
+  "accept_conv_pct": 65.0,
+  "accept_struct_pct": 95.2,
+  "accept_prose_pct": 60.3,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

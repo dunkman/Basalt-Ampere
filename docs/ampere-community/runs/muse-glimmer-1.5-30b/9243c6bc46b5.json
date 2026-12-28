@@ -1,0 +1,38 @@
+{
+  "submitter": "dunkman",
+  "date": "2026-12-28",
+  "commit": "5eb1fca75b",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 400,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.7,
+      "sm_mhz": 1920,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "13th Gen Intel Core i7-13700, 16 cores",
+  "ram_gbps": 80.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2888.6,
+  "prefill_64k_tps": 2523.5,
+  "decode_tps": 305.1,
+  "decode_conv_tps": 134.4,
+  "decode_struct_tps": 728.8,
+  "decode_prose_tps": 101.7,
+  "accept_conv_pct": 21.0,
+  "accept_struct_pct": 95.4,
+  "accept_prose_pct": 14.2,
+  "draft_len_conv": 14.8,
+  "draft_len_struct": 32.7,
+  "draft_len_prose": 14.9,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}
