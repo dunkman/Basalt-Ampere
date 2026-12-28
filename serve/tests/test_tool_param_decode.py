@@ -137,16 +137,36 @@ class MisspelledParameterTags(unittest.TestCase):
 
     def test_the_call_is_refused(self):
         # the tag and its value went into the parameter before it, and the call looked whole (#135)
-        for tag in ("<parameter path>", "<parameter/path>", '<parameter"path>', "<parameter 'path'>", "<parameter  path >"):
-            for first in ("<parameter=owner>\nexample-org\n</parameter>\n", "<parameter=owner>\nexample-org</parameter>",
+        for tag in ("<parameter path>", "<parameter/path>", '<parameter"path>', "<parameter 'path'>", "<parameter  path >",
+                    "<parameter =path>", "<parameter\npath>", "<parameter name>", "<parameter:path>"):
+            for first in ("", "<parameter=owner>\nexample-org\n</parameter>\n", "<parameter=owner>\nexample-org</parameter>",
                           "<parameter=start_line>\n3\n</parameter>\n"):
                 with self.subTest(tag=tag, first=first), self.assertRaisesRegex(ValueError, "malformed tool call"):
                     parse_tool_call(self.body(tag, first), self.SCHEMA)
 
+    def test_a_lone_or_last_one_is_refused(self):
+        for before in ("", "<parameter=owner>\nexample-org\n</parameter>\n"):
+            for tag in ("<parameter path>", "<parameter =path>", '<parameter name="path">'):
+                if before and "name=" in tag:
+                    continue                                # behind a value it is text of that value
+                with self.subTest(before=before, tag=tag), self.assertRaisesRegex(ValueError, "malformed tool call"):
+                    parse_tool_call(f"<function=get_file_contents>\n{before}{tag}\nx\n</parameter>\n</function>", self.SCHEMA)
+
+    def test_behind_xml_text_too(self):
+        value = '<parameter name="a">1</parameter>\n<parameter b>2</parameter>'     # both closes are the text's own
+        body = f"<function=get_file_contents>\n<parameter=owner>\n{value}\n</parameter>\n"
+        self.assertEqual(parse_tool_call(body + "</function>", self.SCHEMA).arguments, {"owner": value})
+        with self.assertRaisesRegex(ValueError, "malformed tool call"):
+            parse_tool_call(body + "<parameter path>\nx\n</parameter>\n</function>", self.SCHEMA)
+
     def test_the_output_has_no_call(self):
-        text = "<tool_call>\n" + self.body("<parameter path>") + "\n</tool_call>"
+        for tag, first in (("<parameter path>", "<parameter=owner>\nexample-org\n</parameter>\n"), ("<parameter path>", ""),
+                           ("<parameter =path>", "<parameter=owner>\nexample-org\n</parameter>\n")):
+            self.no_call("<tool_call>\n" + self.body(tag, first) + "\n</tool_call>")
+
+    def no_call(self, text):
         for step in (1, 7, len(text)):
-            with self.subTest(step=step):
+            with self.subTest(text=text, step=step):
                 p = OutputParser(thinking=False, tools=[self.SCHEMA])
                 events = [e for i in range(0, len(text), step) for e in p.feed(text[i:i + step])] + p.finish()
                 self.assertFalse([e for e in events if e.kind == "tool_call"])
@@ -154,7 +174,8 @@ class MisspelledParameterTags(unittest.TestCase):
 
     def test_xml_text_stays_in_the_value(self):
         for value in ('<parameter name="a">1</parameter>\n<parameter name="b">2</parameter>', "a</parameter>\n<parameter/>",
-                      "a</parameter>\n<parameter>b", "a</parameter>\n<parameters x>", "a <parameter path> b"):
+                      "a</parameter>\n<parameter>b", "a</parameter>\n<parameters x>", "a <parameter path> b",
+                      '1</parameter>\n<parameter style="b">2', '<parameter>1</parameter>\n<parameter b>2</parameter>'):
             body = f"<function=get_file_contents>\n<parameter=owner>\n{value}\n</parameter>\n</function>"
             text = "<tool_call>\n" + body + "\n</tool_call>"
             self.assertEqual(parse_tool_call(body, self.SCHEMA).arguments, {"owner": value})

@@ -222,13 +222,21 @@ static void test_tools() {
         const std::string value = head + first + "<parameter=city>\nParis";
         const std::string rest = first.empty() ? metric : std::string();
         for (const char* close : {"\n</parameter>\n", "</parameter>", "</parameter>\n", "</parameter> \t\n"}) {
-            for (const char* bad : {"<parameter m", "<parameter  days", "<parameter\tunit", "<parameter/m", "<parameter\"", "<parameter'",
-                                    "<parameter name>", "<parameter names", "<parameter n=", "<parameter / "})
-                CHECK(!pre(g, value + close + bad));
-            // XML text goes on
-            for (const char* xml : {"<parameter name=\"a\">1", "<parameter  type = 'b'/>", "<parameter/>", "<parameter>", "<parameters x>",
-                                    "<parameter-list a>", "<param path>", "<parameter\nx>"})
-                CHECK(call_ok(g, value + close + xml + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));
+            // refused at the character behind the stem, where '=' is still there to write; a usual attribute's name is no better
+            for (const char* bad : {" ", "\t", "\n", "/", "\"", "'", ">", ":", ".", " name", " =metric"}) {
+                CHECK(!pre(g, value + close + "<parameter" + bad));
+                // also behind an element of the text that is closed, or that never opened
+                CHECK(!pre(g, value + "<parameter a=\"b\">1</parameter>" + close + "<parameter" + bad));
+                CHECK(!pre(g, value + "<parameter a=\"b\"/>" + close + "<parameter" + bad));
+                CHECK(!pre(g, value + "<parameter a <b>" + close + "<parameter" + bad));
+            }
+            for (const char* text : {"<parameters x>", "<parameter-list a>", "<parameter_x>", "<parameterZ>", "<parameter\xc3\xa9>", "<param path>"})
+                CHECK(call_ok(g, value + close + text + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));
+            // a close that closes an element of the text is text, and so is what follows it, with any attribute
+            for (const char* xml : {"<parameter name=\"a\">", "<parameter>", "<parameter\n  style='x' >", "<parameter/><parameter q=\"/\">"})
+                for (const char* next : {"<parameter style=\"a\">1</parameter>", "<parameter  xml:lang = 'b'/>", "<parameter/>", "<parameter>1</parameter>",
+                                         "<parameter\nx>1</parameter>\n<parameter y=\"2\">3</parameter>"})
+                    CHECK(call_ok(g, value + xml + "1" + close + next + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));
         }
         CHECK(pre(g, value + "\n</parameter>\n" + (first.empty() ? "<parameter=metric>" : "<parameter=days>")));
         // without a close before it the tag is text
@@ -399,7 +407,7 @@ static void test_text_unions() {
         CHECK(!pre(either, head + "{draft}</parameter>\n<parameter=q>"));
         CHECK(!pre(either, head + "{</parameter>\n<parameter=q>"));
         CHECK(!pre(either, head + "{</parameter>\n<parameter q"));
-        CHECK(call_ok(either, head + "{</parameter>\n<parameter name=\"q\">" + tail));
+        CHECK(call_ok(either, head + "{<parameter a=\"p\">1</parameter>\n<parameter name=\"q\">" + tail));
         CHECK(!pre(either, head + "{\n</parameter>\n<parameter=q>"));
     }
     auto object_ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/obj"}]}},

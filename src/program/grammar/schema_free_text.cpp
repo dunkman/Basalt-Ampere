@@ -39,9 +39,6 @@ std::string join_alts(const std::vector<std::string>& v, const std::string& sep)
 
 const std::string kWhitespace = " \t\r\n";
 
-// The attributes an XML `<parameter ...>` element may start with where a value's text goes on after a closing tag.
-const std::vector<std::string> kXmlAttributes = {"class", "id", "key", "name", "ref", "type", "value"};
-
 void add_leading_step(std::vector<std::string>& lead, std::vector<std::string>& brace, const std::string& prefix,
                       const std::string& ch, size_t next) {
     const std::string lit = gbnf_format_literal(ch);
@@ -107,16 +104,24 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
 // node; the move that would complete a tag is the one refused. The text may not end in a state reached by one of
 // `no_end`. For the Qwen form the tags are the sequences that really end a value, so a value may hold a literal
 // closing tag (an XML file, code that prints the tag), the way the output parser reads it.
-// `stem`: the parameter tag without its '=' ("<parameter"). A model that misspells the '=' of the next parameter
-// (`<parameter path>`, `<parameter/path>`, `<parameter"path>`) must not have the tag taken as text of this value, so
-// after a close the stem goes on only as XML does: an attribute, `/>`, `>` or a longer element name.
+// `stem`: the parameter tag without its '=' ("<parameter"). A model that misspells the next parameter's tag (`<parameter path>`,
+// `<parameter/path>`, `<parameter"path>`, `<parameter =path>`) must not have it taken as text of this value. XML text looks
+// the same up to there; what tells them apart is that its closing tag closes an element the value opened (`<parameter
+// name="a">1</parameter>`). So behind a close that closes nothing in the value, the stem goes on only as a longer name
+// (`<parameters`), and '=' remains for the model to write the tag it meant; the value does not end there either. The output parser reads values by the same rule.
 std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>& tags, const std::string& prefix,
                               const std::vector<std::string>& no_end, bool reserve_object, const std::string& close,
                               const std::string& stem) {
     std::vector<std::map<std::string, int>> go(1);
     std::vector<bool> term(1, false);
     std::set<std::string> alpha;
-    for (const std::string& t : tags) {
+    std::vector<std::string> text(1);   // what leads to each state from the first one
+    std::vector<std::string> sequences = tags;
+    if (!stem.empty()) {   // `stem` anywhere: a state of its own, not one to refuse
+        sequences.push_back(stem);
+        alpha.insert({">", "/"});
+    }
+    for (const std::string& t : sequences) {
         int s = 0;
         for (const std::string& ch : utf8_chars(t)) {
             alpha.insert(ch);
@@ -124,6 +129,7 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
             if (it == go[(size_t) s].end()) {
                 go.emplace_back();
                 term.push_back(false);
+                text.push_back(text[(size_t) s] + ch);
                 const int nxt = (int) go.size() - 1;
                 go[(size_t) s][ch] = nxt;
                 s = nxt;
@@ -131,11 +137,10 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
                 s = it->second;
             }
         }
-        term[(size_t) s] = true;
+        if (&t != &sequences.back() || stem.empty()) term[(size_t) s] = true;
     }
     const std::string close_whitespace = " \t\r\n\v\f";
     for (char ch : close_whitespace) alpha.insert(std::string(1, ch));
-    if (!stem.empty()) alpha.insert({"\"", "'", "/"});
     const size_t n = go.size();
     std::vector<int> fail(n, 0);
     std::vector<std::map<std::string, int>> delta(n);
@@ -173,42 +178,47 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
             delta[(size_t) padded][std::string(1, ch)] = padded;
         }
     }
-    // The states after the stem, numbered past the trie's. Each lists every move it has; any other character is refused.
-    constexpr int kRefused = -1;
-    std::vector<std::map<std::string, int>> after_stem;
-    if (!stem.empty()) {
-        const auto add_state = [&] {
-            after_stem.emplace_back();
-            return (int) (n + after_stem.size() - 1);
-        };
-        const auto moves = [&](int s) -> std::map<std::string, int>& { return after_stem[(size_t) s - n]; };
-        const int slash = add_state(), space = add_state(), equals = add_state();
-        moves(slash)[">"] = 0;
-        moves(equals)["="] = 0;
-        for (const char* ws : {" ", "\t"}) {
-            moves(space)[ws] = space;
-            moves(equals)[ws] = equals;
+    // Beside the trie's state: what the value has open of an element named like the parameter tag. `closed`: the close just read
+    // was that element's. One element, not a stack: XML with such an element inside another is refused at the inner one's end.
+    enum Element { none, in_tag, tag_slash, open, closed };
+    struct At {
+        int s;
+        Element e;
+        bool operator<(const At& o) const { return s != o.s ? s < o.s : e < o.e; }
+    };
+    const auto ends_in = [&](int s, const std::string& end) { return !end.empty() && text[(size_t) s].ends_with(end); };
+    const auto behind_close = [&](int s) { return text[(size_t) s].find(close) != std::string::npos; };
+    // whether the stem goes on as a longer element name; any character that is not ASCII counts
+    const auto named = [](const std::string& ch) {
+        const unsigned char u = (unsigned char) ch[0];
+        return u >= 0x80 || (u >= '0' && u <= '9') || (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || u == '_' || u == '-';
+    };
+    const auto unopened = [&](const At& at) { return at.e == none && ends_in(at.s, stem) && behind_close(at.s); };
+    // The state after `ch`, "" for a character outside `alpha`; s < 0: refused.
+    const auto step = [&](const At& at, const std::string& ch) -> At {
+        const int s = ch.empty() ? 0 : delta[(size_t) at.s].at(ch);
+        if (term[(size_t) s]) return {-1, none};
+        if (stem.empty()) return {s, none};
+        if (ends_in(at.s, stem)) {
+            if (unopened(at) && (ch.empty() || !named(ch))) return {-1, none};
+            if (ch == ">") return {s, open};
+            if (ch.size() == 1 && close_whitespace.find(ch[0]) != std::string::npos) return {s, in_tag};
+        } else if (at.e == in_tag || at.e == tag_slash) {
+            if (ch == ">") return {s, at.e == in_tag ? open : none};
+            return {s, ch == "<" ? none : ch == "/" ? tag_slash : in_tag};
         }
-        for (const std::string& attribute : kXmlAttributes) {
-            int s = space;
-            for (char ch : attribute) {
-                const std::string key(1, ch);
-                if (!moves(s).count(key)) {
-                    const int next = add_state();
-                    moves(s)[key] = next;
-                }
-                s = moves(s).at(key);
-            }
-            moves(s)["="] = 0;
-            for (const char* ws : {" ", "\t"}) moves(s)[ws] = equals;
-        }
-        for (const std::string& before : {close, close + "\n", "\n" + close + "\n"}) {
-            auto& next = delta[(size_t) state_of(before + stem)];
-            next["\""] = next["'"] = kRefused;
-            next["/"] = slash;
-            next[" "] = next["\t"] = space;
-        }
-    }
+        if (ch == ">" && ends_in(s, close)) return {s, at.e == open ? closed : none};
+        return {s, at.e == closed && !behind_close(s) ? none : at.e};
+    };
+    // the trie's own states keep their numbers; the others follow as they are reached
+    std::map<At, size_t> number;
+    std::vector<At> states;
+    const auto number_of = [&](const At& at) {
+        const auto [it, fresh] = number.emplace(at, states.size());
+        if (fresh) states.push_back(at);
+        return it->second;
+    };
+    for (size_t s = 0; s < n; ++s) (void) number_of({(int) s, none});
     std::string excluded;
     for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
     // the value is always followed by its close, so a text ending in a `no_end` sequence would read the close twice
@@ -221,28 +231,34 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
         }
         nonfinal[(size_t) s] = true;
     }
-    for (size_t s = 0; s < n; ++s) {
-        if (term[s]) continue;
+    std::string name_rest;   // the characters a longer name goes on with, less those of `alpha`
+    for (int c = '0'; c <= 'z'; ++c)
+        if (const std::string ch(1, (char) c); named(ch) && !alpha.count(ch)) name_rest += ch;
+    if (!alpha.count("-")) name_rest += "\\-";
+    name_rest += "\\u0080-\\U0010ffff";
+    for (size_t i = 0; i < states.size(); ++i) {
+        const At at = states[i];
+        if (term[(size_t) at.s]) continue;
         std::vector<std::string> alts, lead, brace;
         for (const std::string& a : alpha) {
-            const int t = delta[s][a];
-            if (t == kRefused || ((size_t) t < n && term[(size_t) t])) continue;
-            alts.push_back(gbnf_format_literal(a) + " " + prefix + std::to_string(t));
-            if (reserve_object) add_leading_step(lead, brace, prefix, a, (size_t) t);
+            const At t = step(at, a);
+            if (t.s < 0) continue;
+            const size_t next = number_of(t);
+            alts.push_back(gbnf_format_literal(a) + " " + prefix + std::to_string(next));
+            if (reserve_object) add_leading_step(lead, brace, prefix, a, next);
         }
-        alts.push_back("[^" + excluded + "] " + prefix + "0");
-        if (!nonfinal[s]) alts.push_back("\"\"");
-        c.add_rule(prefix + std::to_string(s), join_alts(alts, " | "));
-        if (reserve_object) add_leading_rule(c, lead, brace, prefix, alpha, excluded, s, !nonfinal[s]);
-    }
-    for (size_t i = 0; i < after_stem.size(); ++i) {
-        const std::string id = std::to_string(n + i);
-        std::vector<std::string> alts;
-        for (const auto& [ch, t] : after_stem[i]) alts.push_back(gbnf_format_literal(ch) + " " + prefix + std::to_string(t));
+        if (unopened(at)) alts.push_back("[" + name_rest + "] " + prefix + "0");
+        else alts.push_back("[^" + excluded + "] " + prefix + std::to_string(number_of(step(at, ""))));
+        const bool can_end = !nonfinal[(size_t) at.s] && !unopened(at);
+        if (can_end) alts.push_back("\"\"");
+        const std::string id = std::to_string(i);
         c.add_rule(prefix + id, join_alts(alts, " | "));
-        // the stem is not whitespace, so a value's leading rules never get here; they only name these states
-        if (reserve_object)
+        if (!reserve_object) continue;
+        if (i < n) {
+            add_leading_rule(c, lead, brace, prefix, alpha, excluded, i, can_end);
+        } else {   // only text leads here, so a value's leading rules never do; they only name these states
             for (const char* kind : {"lead-", "brace-"}) c.add_rule(prefix + kind + id, prefix + id);
+        }
     }
     return prefix + (reserve_object ? "lead-0" : "0");
 }
