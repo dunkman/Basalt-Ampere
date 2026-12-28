@@ -215,20 +215,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const bool chunk = w.prompt_rows(rows);
     const bool fp32_prompt = chunk && BASALT_CUDA_CC < 89;
     if (fp32_prompt) {
-        // The merged layout reuses xa/go/update and projection storage.  Normalize bounded slices into private scratch,
-        // copy them back to go, and only then run the output product: an update overlapping the projection must not
-        // overwrite a gate row that a later slice still needs.  The FP16 product then reads FP32 go rows, not codes.
-        const int64_t cols = s.out_cols();
-        const int cap = prompt_->gdp_norm_row_cap();
-        if (cap <= 0 || !prompt_->gdp_norm_rows() || !prompt_->gdp_norm_codes())
-            throw std::runtime_error("mistral5 prompt: GDP fallback scratch is not allocated");
-        for (int r = 0; r < rows; r += cap) {
-            const int part = std::min(cap, rows - r);
-            gdp_gate_norm(w.go + (size_t) r * cols, w.proj + cc + (size_t) r * P, P, b.gdp.norm, g_.rms_eps,
-                          part, s, prompt_->gdp_norm_rows(), prompt_->gdp_norm_codes(), GdpCodes::Q8_1, stream_);
-            cudaMemcpyAsync(w.go + (size_t) r * cols, prompt_->gdp_norm_rows(), (size_t) part * cols * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_);
-        }
+        // Below sm_89 the BF16 output product reads the FP32 gated/normed rows directly from go.
+        gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, w.go, nullptr, GdpCodes::Q8_1, stream_);
         mx8(w, b.gdp.out, w.go, rows, w.upd);
     } else {
         gdp_gate_norm(w.go, w.proj + cc, P, b.gdp.norm, g_.rms_eps, rows, s, nullptr,
@@ -567,7 +555,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 }
                 cudaEventRecord(join_ev_, side_);
             } else {
-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+                moe_start(w, b.moe, w.xr, rows, true);
             }
         } else {
             step(attn, {}, 1);
@@ -581,6 +569,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
+        } else {
+            moe_finish(w, b.moe, rows, true, w.routed);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }

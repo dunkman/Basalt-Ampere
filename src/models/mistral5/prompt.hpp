@@ -3,7 +3,8 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). On sm_89+ the MXFP8 products run on the FP8
 // block-scaled tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, and the routed
 // experts' MXFP4 codes widened to E4M3/FP16 against MXFP8 rows on the tensor cores (W4A8). Below sm_89 the dense products
-// use the FP16 fallback and the MXFP4 experts use int8 (or FP16 when a peer computes). Experts are grouped by expert and
+// expand to BF16 and multiply through cuBLAS (prefill/dense_f16.hpp holds the alternate FP16 kernel), and the MXFP4
+// experts use int8 (or FP16 when a peer computes). Experts are grouped by expert and
 // read in place: the card's from the tier, the others copied from the RAM tier into the staging's rings in turn.
 // The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the down product's
 // MXFP8 rows on sm_89+ (or FP32/q8_1 rows in the fallback). The path's
@@ -157,7 +158,7 @@ public:
     /// overlap the copies; a routed-only read copies in experts() instead.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T.  Null x uses input_planes() on sm_89+; below it x must be FP32 and the
-    /// product uses the dense-FP16 software fallback.
+    /// product expands the weights to BF16 and uses cuBLAS.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
     void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
@@ -168,7 +169,8 @@ public:
     void* gdp_norm_codes() { return gdp_codes_; }
     int gdp_norm_row_cap() const { return gdp_norm_cap_; }
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp).  On sm_89+ x is null
-    /// and H goes from the up product's epilogue to MXFP8 planes; below sm_89 x is the FP32 input and H stays in FP32.
+    /// and H goes from the up product's epilogue to MXFP8 planes; below sm_89 x is the FP32 input and H stays in FP32
+    /// (both products expand to BF16 and use cuBLAS).
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
@@ -231,9 +233,11 @@ private:
     void int8_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     std::unique_ptr<prefill::mmq::Context> mmq_;
     void *xq_int8_ = nullptr, *xq_h_ = nullptr;
-    // dense MXFP8 below sm_89 (dense_f16): the MLP's H, one slice of the rows and one of the expanded weights
+    // dense MXFP8 below sm_89 (dense_bf16; dense_f16 is the alternate FP16 kernel): the MLP's H, one slice of the rows
+    // and one of the expanded weights
     float* h_ = nullptr;
     void dense_f16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    void dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     uint16_t *dense_x_ = nullptr, *dense_w_ = nullptr;
     // The GDP gate needs FP32 rows and q8_1 codes below sm_89.  These are separate from the shared prompt work layout:
     // its xa/go/update aliases are live for other products in the merged upstream layout.

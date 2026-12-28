@@ -963,10 +963,23 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     const bool h8 = heads <= 8;
     switch (c.fmt) {
         case KvFmt::Fp8:
+#if BASALT_CUDA_CC < 90
+            // Long prompt batches below sm_90 use the BF16 row-tile kernel; short rows keep the two-term path.
+            if (rows > kRows && heads == kSdsaMaxHeads) {
+                if (h8) attend_rows_kernel<KvFmt::Fp8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                else attend_rows_kernel<KvFmt::Fp8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            } else
+#endif
             if (h8) launch_attend_rows_tc<KvFmt::Fp8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             else launch_attend_rows_tc<KvFmt::Fp8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             break;
         case KvFmt::Int8:
+#if BASALT_CUDA_CC < 90
+            if (rows > kRows && heads == kSdsaMaxHeads) {
+                if (h8) attend_rows_kernel<KvFmt::Int8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                else attend_rows_kernel<KvFmt::Int8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+            } else
+#endif
             if (h8) launch_attend_rows_tc<KvFmt::Int8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             else launch_attend_rows_tc<KvFmt::Int8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             break;

@@ -38,11 +38,11 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
-    // Prompt chunks finish the routed branch before the mixer and the shared MLP. Window branches can overlap.
+    // Prompt chunks overlap the routed branch's second-card and CPU work with the mixer and shared MLP.
     const bool chunk = R > kRows && !batch;
     w.prompt = chunk;
-    // Count disjoint buffers for the tier's placement budget. Reuse their space only when laying out a prompt:
-    // shrinking the budget itself would change which experts decode on the CPU after the prompt.
+    // The tier's placement budget counts disjoint buffers. Prompt buffers stay disjoint so the routed branch can
+    // overlap the mixer and shared MLP; `reuse` remains for callers that opt into a shared layout.
     const bool share = chunk && reuse;
     const int64_t hidden = R * E;
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
@@ -217,7 +217,8 @@ uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share
 
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs) {
     bool ok = true;
-    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, true);
+    // Prompt buffers stay disjoint (old layout) so the routed branch can overlap the mixer and shared MLP.
+    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, false);
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
 }

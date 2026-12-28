@@ -89,7 +89,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   the read's last pass as one more chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make
   a pass, and a sweep of the staging, of its own.
   From `sm_89` on the MXFP8 projections use the FP8 path (activations rounded to E4M3 per 32 values); below it each dense
-  matrix is expanded to scaled FP16 rows and multiplied on the FP16 tensor cores. The experts are grouped by expert against
+  matrix is expanded exactly to BF16 and multiplied by cuBLAS against BF16 rows. The experts are grouped by expert against
   their MXFP4 bytes: from `sm_89` on the FP8/FP16 path where supported, below it on the int8 ones, except when a second card
   computes below, when both cards use FP16 (the E4M3 and E2M1 values widened exactly to FP16). The DeltaProduct state is
   kept as the rows go, and shorter reads run as decode windows. When one second card holds expert homes and the main card
