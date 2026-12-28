@@ -54,8 +54,11 @@ Measured on `v0.11.0-ampere.2` (`3c7a824a83`) and `v0.11.0-ampere.4` (`f81bbd5e3
 
 ## Submitting Your Ampere Run
 
-Have an RTX 3080, RTX 3090 (single or dual), RTX A4000 / A5000 / A6000, or A100 / A30 (`sm_80`)? Open a PR updating this page (or post in [Issues](https://github.com/dunkman/Basalt-Ampere/issues)) with:
-- Exact GPU(s), power limit, driver version, CUDA toolkit, and OS
-- Commit hash or release tag (e.g., `v0.11.0-ampere.1`)
-- Model pack + exact CLI flags (`--kv`, `--max-context`, `--spec`, `--gpu-mode`, `--vision`)
-- `basalt-bench` output (prefill & decode `tok/s`, acceptance, VRAM / RAM usage)
+Have an RTX 3060 / 3070 / 3080 / 3090 (single or dual), RTX A4000 / A5000 / A6000, or A100 / A30 (`sm_80`)?
+
+- **Standardized community runs (preferred):** Follow [docs/ampere-community.md](ampere-community.md) to generate a validated JSON row with `basalt-bench --community --model PACK --submitter NAME --community-dir docs/ampere-community` and open a PR with only that file under `docs/ampere-community/runs/`.
+- **Custom-flag runs or `llama.cpp` comparisons:** Open a PR updating this page (or post in [Issues](https://github.com/dunkman/Basalt-Ampere/issues)) with:
+  - Exact GPU(s), power limit, driver version, CUDA toolkit, and OS
+  - Commit hash or release tag (e.g., `v0.11.0-ampere.4`)
+  - Model pack + exact CLI flags (`--kv`, `--max-context`, `--spec`, `--gpu-mode`, `--vision`)
+  - `basalt-bench` output (prefill & decode `tok/s`, acceptance, VRAM / RAM usage)
