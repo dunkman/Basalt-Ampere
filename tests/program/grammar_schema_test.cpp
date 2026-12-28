@@ -233,7 +233,8 @@ static void test_tools() {
             for (const char* text : {"<parameters x>", "<parameter-list a>", "<parameter_x>", "<parameterZ>", "<parameter\xc3\xa9>", "<param path>"})
                 CHECK(call_ok(g, value + close + text + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));
             // a close that closes an element of the text is text, and so is what follows it, with any attribute
-            for (const char* xml : {"<parameter name=\"a\">", "<parameter>", "<parameter\n  style='x' >", "<parameter/><parameter q=\"/\">"})
+            for (const char* xml : {"<parameter name=\"a\">", "<parameter>", "<parameter\n  style='x' >", "<parameter/><parameter q=\"/\">",
+                                    "<parameter name=\"a/>b\">", "<parameter name='a>b'>"})
                 for (const char* next : {"<parameter style=\"a\">1</parameter>", "<parameter  xml:lang = 'b'/>", "<parameter/>", "<parameter>1</parameter>",
                                          "<parameter\nx>1</parameter>\n<parameter y=\"2\">3</parameter>"})
                     CHECK(call_ok(g, value + xml + "1" + close + next + "\n</parameter>\n" + rest + "</function>\n</tool_call>"));

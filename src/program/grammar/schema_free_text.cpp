@@ -119,7 +119,7 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
     std::vector<std::string> sequences = tags;
     if (!stem.empty()) {   // `stem` anywhere: a state of its own, not one to refuse
         sequences.push_back(stem);
-        alpha.insert({">", "/"});
+        alpha.insert({">", "/", "\"", "'"});
     }
     for (const std::string& t : sequences) {
         int s = 0;
@@ -180,7 +180,7 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
     }
     // Beside the trie's state: what the value has open of an element named like the parameter tag. `closed`: the close just read
     // was that element's. One element, not a stack: XML with such an element inside another is refused at the inner one's end.
-    enum Element { none, in_tag, tag_slash, open, closed };
+    enum Element { none, in_tag, tag_slash, in_dquote, in_squote, open, closed };
     struct At {
         int s;
         Element e;
@@ -204,8 +204,14 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
             if (ch == ">") return {s, open};
             if (ch.size() == 1 && close_whitespace.find(ch[0]) != std::string::npos) return {s, in_tag};
         } else if (at.e == in_tag || at.e == tag_slash) {
+            if (ch == "\"") return {s, in_dquote};
+            if (ch == "'") return {s, in_squote};
             if (ch == ">") return {s, at.e == in_tag ? open : none};
             return {s, ch == "<" ? none : ch == "/" ? tag_slash : in_tag};
+        } else if (at.e == in_dquote) {
+            return {s, ch == "\"" ? in_tag : in_dquote};
+        } else if (at.e == in_squote) {
+            return {s, ch == "'" ? in_tag : in_squote};
         }
         if (ch == ">" && ends_in(s, close)) return {s, at.e == open ? closed : none};
         return {s, at.e == closed && !behind_close(s) ? none : at.e};

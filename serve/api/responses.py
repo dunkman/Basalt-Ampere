@@ -777,13 +777,22 @@ class Assembler:
                 item["encrypted_content"] = ENCRYPTED_PREFIX + base64.b64encode(
                     json.dumps({"text": text}, ensure_ascii=False).encode("utf-8")).decode("ascii")
         elif item["type"] == "function_call":
-            out.append(self.event("response.function_call_arguments.done", item_id=item["id"], output_index=at,
-                                  name=item["name"], arguments=item["arguments"]))
+            if status == "completed":
+                out.append(self.event("response.function_call_arguments.done", item_id=item["id"], output_index=at,
+                                      name=item["name"], arguments=item["arguments"]))
         elif item["type"] == "custom_tool_call":
-            out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
-                                  input=item["input"]))
+            if status == "completed":
+                out.append(self.event("response.custom_tool_call_input.done", item_id=item["id"], output_index=at,
+                                      input=item["input"]))
         out.append(self.event("response.output_item.done", output_index=at, item=copy.deepcopy(item)))
         return out
+
+    def _close_open(self) -> list[dict]:
+        """Close the open item before switching channels: a call that never received tool_call was rejected."""
+        if self.item is None:
+            return []
+        is_call = self.item["type"] in ("function_call", "custom_tool_call", "tool_search_call")
+        return self.close("incomplete" if is_call else "completed")
 
     def logprob(self, channel: str, entry: dict, index: int | None = None) -> None:
         """A generated token's logprobs (Service.run's "logprobs" event): the answer's and the thinking's ride their next
@@ -802,7 +811,7 @@ class Assembler:
             if not ev.text:
                 return out
             if self.item is None or self.item["type"] != "reasoning":
-                out += self.close()
+                out += self._close_open()
                 item = {"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": []}
                 if self.summary_channel:
                     item["summary"].append({"type": "summary_text", "text": ""})
@@ -824,7 +833,7 @@ class Assembler:
             if not ev.text:
                 return out
             if self.item is None or self.item["type"] != "message":
-                out += self.close()
+                out += self._close_open()
                 out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
                                    "role": "assistant", "content": []})
             self._chunks.append(ev.text)
@@ -836,7 +845,7 @@ class Assembler:
             out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, logprobs=lps))
         elif kind == "tool_start":
-            out += self.close()
+            out += self._close_open()
             out += self._open(self._call_item(ev))
         elif kind == "tool_args":
             item = self.item
@@ -856,7 +865,7 @@ class Assembler:
         elif kind == "tool_call":
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:     # a call that was not announced while written
-                out += self.close()
+                out += self._close_open()
                 out += self._open(self._call_item(ev))
                 item = self.item
                 if item["type"] == "function_call":

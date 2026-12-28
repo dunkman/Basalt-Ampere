@@ -38,10 +38,10 @@ PARAM_START = "<parameter="
 FUNC_START = "<function="
 # A tag that starts like a parameter's and goes on neither with its `=` nor as a longer name (`<parameters>`): the next parameter
 # misspelled (`<parameter path>`, `<parameter/path>`, `<parameter"path>`, `<parameter =path>`), or XML text in a value.
-_PARAM_LIKE = re.compile(r"<parameter(?![\w=\-]|[^\x00-\x7f])([^<>]{0,200})(>?)")
+_PARAM_LIKE = re.compile(r"<parameter(?![\w=\-]|[^\x00-\x7f])([^<>]*)(>?)")
 _ATTRIBUTE = re.compile(r"""\s+[A-Za-z_:][\w:.\-]*\s*=\s*["']""")
-# what a value opens and closes of such elements; a tag that a `<` breaks off opens nothing
-_ELEMENT = re.compile(r"</parameter>|<parameter(?=[ \t\r\n\v\f>])[^<>]*(>?)")
+# what a value opens and closes of such elements; quoted attribute values keep `/` and `>` as text
+_ELEMENT = re.compile(r"""</parameter>|<parameter(?=[ \t\r\n\v\f>])(?:[^<>'"]|"[^"]*"|'[^']*')*(>?)""")
 _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
 _DQUOTE = re.compile(r'(?<!\\)(?:\\\\)*"')        # a double quote behind an even run of backslashes
 _QUOTE_OPENERS = (" ", "\t", "(", "[", "{", ":")      # a quote right after one of these opens a quotation
@@ -95,16 +95,17 @@ def _misspelled_param(after: str) -> bool | None:
     if not m or _ATTRIBUTE.match(m[1]):
         return False
     if not m[2]:
-        return None if m.end() == len(after) and len(m[1]) < 200 else False
+        return None if m.end() == len(after) else False
     return bool(m[1].strip(_PARAM_GAP + "/"))
 
 
 def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
-                    opener: str = CALL_START) -> tuple[int, bool]:
+                    opener: str = CALL_START, start: int = 0, elem_state: list | None = None) -> tuple[int, bool]:
     """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
     </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True."""
-    at = text.find(PARAM_END)
+    at = text.find(PARAM_END, start)
     fallback = -1
+    elem_pos, elem_open = (elem_state[0], elem_state[1]) if elem_state is not None else (0, False)
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
         candidate = -1
@@ -130,10 +131,18 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                 candidate = -2 if not final and (not tail or close.startswith(tail)) else at
         elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
             candidate = at if final else -2
-        elif after.startswith("<parameter") and not _closes_element(text, at):
-            # the value ends at a misspelled tag, and parse_tool_call refuses the call
-            bad = _misspelled_param(after)
-            candidate = at if bad else -2 if bad is None and not final else -1
+        elif after.startswith("<parameter"):
+            if elem_pos > at:
+                elem_pos, elem_open = 0, False
+            for m in _ELEMENT.finditer(text, elem_pos, at):
+                elem_open = m[0] != PARAM_END and bool(m[1]) and not m[0].endswith("/>")
+            elem_pos = at
+            if elem_state is not None:
+                elem_state[0], elem_state[1] = elem_pos, elem_open
+            if not elem_open:
+                # the value ends at a misspelled tag, and parse_tool_call refuses the call
+                bad = _misspelled_param(after)
+                candidate = at if bad else -2 if bad is None and not final else -1
         if candidate != -1:
             if len(_QUOTED_OPEN.findall(text, 0, at)) <= text.count(FUNC_END, 0, at):
                 return candidate, wait_tags
