@@ -305,14 +305,16 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < (size_t) m * n; ++i) {
                 const float was = bf_y[(size_t) first * n + i];
                 bf_differ += std::memcmp(&was, &y1[i], 4) != 0;
-                bf_worst = std::max(bf_worst, std::fabs((double) was - y1[i]));
+                const double diff = std::fabs((double) was - y1[i]);
+                bf_worst = std::max(bf_worst, std::isfinite(diff) ? diff : INFINITY);
             }
         };
         for (int r = 0; r < check; ++r) against_bf16(r, 1);
         against_bf16(1, 33);
         against_bf16(0, 1000);
         std::printf("  BF16 rows alone or shorter: %ld values differ, max abs %.3e\n", bf_differ, bf_worst);
-        fails += !(bf_worst <= 1e-4 * std::sqrt((double) K));
+        // cuBLAS may sum in a different order for a shorter launch; every value must still be finite and within tolerance.
+        fails += !std::isfinite(bf_worst) || !(bf_worst <= 1e-4 * std::sqrt((double) K));
 
         if (bench) {
             const double te = median_s(scale), tg = median_s([&] { product(0, rows); });

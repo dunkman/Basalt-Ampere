@@ -126,6 +126,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->use(0);
     } catch (const std::exception& e) {
         prompt_->hold(false);
+        prompt_->retire_peer_work();
         err = e.what();
         return false;
     }

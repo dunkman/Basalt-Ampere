@@ -185,6 +185,8 @@ public:
     /// Before layer l's latent_combine: the pairs a second card computed (experts() sent them) laid into `out` as one
     /// weighted row each. Nothing when no second card computes in this read.
     void experts_finish(int l, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st);
+    /// Retire a second card's outstanding work after an error before another read reuses its queues.
+    void retire_peer_work();
     /// A second card computes its homes' pairs and part of the RAM experts' in the reads: both cards' links carry a
     /// pass's copies.
     bool peer_computes() const { return pr_.enabled; }
@@ -310,8 +312,11 @@ private:
         float* part_main = nullptr;                   // in alloc_all: [2][rows_][n_latent]
         const float* lat_src = nullptr;               // the layer's latent rows and weights (route)
         const float* rw_src = nullptr;
+        struct PendingPart {
+            int half, layer, rows;
+        };
         int calls = 0;
-        std::vector<int> pending;    // the halves sent and not yet laid in
+        std::vector<PendingPart> pending;    // the halves sent and not yet laid in
         uint8_t* pstaging = nullptr; // this read: [2][xcap] slots on the second card
         int xcap = 0;
         int logged = -1;              // the most staged a layer, as last logged

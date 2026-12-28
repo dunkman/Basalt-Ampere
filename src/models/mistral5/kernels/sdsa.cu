@@ -963,23 +963,10 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     const bool h8 = heads <= 8;
     switch (c.fmt) {
         case KvFmt::Fp8:
-#if BASALT_CUDA_CC < 90
-            // Long prompt batches below sm_90 use the BF16 row-tile kernel; short rows keep the two-term path.
-            if (rows > kRows && heads == kSdsaMaxHeads) {
-                if (h8) attend_rows_kernel<KvFmt::Fp8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-                else attend_rows_kernel<KvFmt::Fp8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-            } else
-#endif
             if (h8) launch_attend_rows_tc<KvFmt::Fp8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             else launch_attend_rows_tc<KvFmt::Fp8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             break;
         case KvFmt::Int8:
-#if BASALT_CUDA_CC < 90
-            if (rows > kRows && heads == kSdsaMaxHeads) {
-                if (h8) attend_rows_kernel<KvFmt::Int8, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-                else attend_rows_kernel<KvFmt::Int8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-            } else
-#endif
             if (h8) launch_attend_rows_tc<KvFmt::Int8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             else launch_attend_rows_tc<KvFmt::Int8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
             break;
@@ -993,6 +980,35 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
             break;
     }
     check("sdsa_attend_rows");
+}
+
+void sdsa_attend_rows_prompt(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
+                             int top_k, float scale, const SdsaCache& c, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows_prompt: too many heads");
+#if BASALT_CUDA_CC < 90
+    if (heads == kSdsaMaxHeads) {
+        const cudaStream_t st = (cudaStream_t) stream;
+        const int64_t cs = kv_stride(c);
+        switch (c.fmt) {
+            case KvFmt::Fp8:
+                attend_rows_kernel<KvFmt::Fp8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                break;
+            case KvFmt::Int8:
+                attend_rows_kernel<KvFmt::Int8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                break;
+            case KvFmt::Bf16:
+                attend_rows_kernel<KvFmt::Bf16, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
+                break;
+        }
+        check("sdsa_attend_rows_prompt");
+        return;
+    }
+#endif
+    sdsa_attend_rows(q, ld_q, pos, sel, rows, heads, top_k, scale, c, out, stream);
 }
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

@@ -268,7 +268,7 @@ const int32_t* PromptPath::experts_peer(int l, const int32_t* ids, int rows, cud
         if (pr_.pstaging && !hold_) cudaEventRecord(pr_.pstdone[l & 1], pr_.st);   // the layer's staging is free for l + 2
     }
     if (pr_.pstaging && !hold_ && l + 2 < g.n_moe) issue_peer(l + 2);
-    pr_.pending.push_back(b);
+    pr_.pending.push_back({b, l, rows});
     return mine;
 }
 
@@ -300,11 +300,28 @@ bool PromptPath::write_peer_tables(std::vector<const void*>& up, std::vector<con
            cudaMemcpy((void*) pr_.dn, pdn.data(), pdn.size() * sizeof(void*), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+void PromptPath::retire_peer_work() {
+    if (!pr_.enabled) return;
+    (void) cudaStreamSynchronize(pr_.out);
+    (void) cudaStreamSynchronize(pr_.in);
+    {
+        OnDevice on(pr_.dev);
+        if (pr_.st) (void) cudaStreamSynchronize(pr_.st);
+        if (pr_.pcopy) (void) cudaStreamSynchronize(pr_.pcopy);
+    }
+    pr_.pending.clear();
+    pr_.calls = 0;
+}
+
 void PromptPath::experts_finish(int l, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st) {
     if (!pr_.active || pr_.pending.empty()) return;
-    const Geometry& g = m_.geo();
-    const int k = g.n_used, LT = g.n_latent, b = pr_.pending.front();
+    const auto part = pr_.pending.front();
+    if (part.layer != l || part.rows != rows)
+        throw std::runtime_error("mistral5 prompt: the second card's part belongs to another layer or read");
     pr_.pending.erase(pr_.pending.begin());
+    const int b = part.half;
+    const Geometry& g = m_.geo();
+    const int k = g.n_used, LT = g.n_latent;
     float* pm = pr_.part_main + (size_t) b * rows_ * LT;
     cudaStreamWaitEvent(pr_.in, pr_.pdone[b], 0);
     cudaMemcpyAsync(pm, pr_.h_part + (size_t) b * kMaxChunk * LT, (size_t) rows * LT * 4, cudaMemcpyHostToDevice, pr_.in);

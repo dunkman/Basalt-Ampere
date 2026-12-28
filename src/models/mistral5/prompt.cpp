@@ -431,12 +431,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
         }
         return selective_ ? std::min(most, iq::kGroup) : most;
     };
-    // the room: the buffers, and the staging rings of the experts off the card, which grow as the tier lends
-    const auto savings_at = [&](int w) {
-        const uint64_t budget = prompt_work_bytes(g, w, m_.context(), false) + input_bytes(g, w, false);
-        const uint64_t used = prompt_work_bytes(g, w, m_.context(), true) + input_bytes(g, w, true);
-        return budget > used ? budget - used : 0;
-    };
+    // the room: the buffers, and the staging rings of the experts off the card, which grow as the tier lends.
+    // work_layout keeps the prompt buffers disjoint, so there is no shared-layout savings to credit.
+    const auto savings_at = [&](int) -> uint64_t { return 0; };
     const auto savings = [&] { return savings_at(rows_); };
     int most = most_off();
     sliced_ = false;
@@ -565,9 +562,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
-        // the other chunks' streams fit beside what the buffers take.
-        const uint64_t held = tier->free_floor() + own - savings() + (uint64_t) stage_rings_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+        // The buffers take their disjoint layout, the full budget the start's placement keeps: the other chunks' streams
+        // fit beside what the buffers take.
+        const uint64_t held = tier->free_floor() + own + (uint64_t) stage_rings_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
         free_b += tier->lent_bytes();
         pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
@@ -635,9 +632,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
-    // If sharing saves the entire loan, the allocations fit outside it. Protect even its last slot.
+    // The buffers are disjoint: a loan is always usable for them and has no shared-layout savings to protect.
     const uint64_t loan = tier->lent_bytes();
-    const bool protect = loan && loan <= savings() && !sliced_;   // (slices spent the savings on their width)
+    const bool protect = false;
     bufs_.left = protect ? 0 : loan;
     stage_n_ = ring_n();
     // The room for the slices' buffers was there but in pieces: fewer chunks, then a narrower one. The staging's clear

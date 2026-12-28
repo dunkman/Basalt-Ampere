@@ -892,6 +892,35 @@ void run_microbenches(cudaStream_t st) {
         cudaFree(p);
 }
 
+// Prompt attention uses one row kernel for every launch width: row 0 alone and inside a 17-row group must match bitwise.
+void test_attend_prompt_row_independence(cudaStream_t st) {
+    constexpr int kH = 16, kTop = 64, kKeys = 128, kRows = 17;
+    const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
+    const int64_t width = (int64_t) kH * kSdsaHeadDim;
+    const auto k_in = rnd((size_t) kKeys * kSdsaHeadDim, -1.f, 1.f, 1101);
+    const auto v_in = rnd((size_t) kKeys * kSdsaHeadDim, -1.f, 1.f, 1102);
+    const auto q_in = rnd((size_t) kRows * width, -1.f, 1.f, 1103);
+    std::vector<int32_t> all_pos((size_t) kKeys), pos((size_t) kRows, kKeys - 1), sel((size_t) kRows * kTop);
+    std::iota(all_pos.begin(), all_pos.end(), 0);
+    for (int r = 0; r < kRows; ++r)
+        for (int i = 0; i < kTop; ++i) sel[(size_t) r * kTop + i] = (int32_t) ((i * 3 + r * 5) % kKeys);
+    SdsaCache c{};
+    c.fmt = KvFmt::Fp8;
+    c.kv = zeros<uint8_t>((size_t) kKeys * kv_row_bytes(c.fmt));
+    float *dk = dev(k_in), *dv = dev(v_in), *dq = dev(q_in);
+    int32_t *d_all = dev(all_pos), *d_pos = dev(pos), *d_sel = dev(sel);
+    float *o1 = zeros<float>((size_t) width), *o17 = zeros<float>((size_t) kRows * width);
+    kv_store(dk, dv, kSdsaHeadDim, d_all, kKeys, c, st);
+    sdsa_attend_rows_prompt(dq, width, d_pos, d_sel, 1, kH, kTop, scale, c, o1, st);
+    sdsa_attend_rows_prompt(dq, width, d_pos, d_sel, kRows, kH, kTop, scale, c, o17, st);
+    ck(cudaStreamSynchronize(st), "prompt attend rows");
+    expect(host(o1, (size_t) width) == host(o17, (size_t) width),
+           "sdsa_attend_rows_prompt: row 0 alone and in a 17-row launch is bitwise identical");
+    for (void* p : {(void*) dk, (void*) dv, (void*) dq, (void*) d_all, (void*) d_pos, (void*) d_sel, (void*) o1,
+                    (void*) o17, (void*) c.kv})
+        cudaFree(p);
+}
+
 void test_attend_stress(cudaStream_t st) {
     constexpr int kTop = 2048, kRows = 8; const int64_t n_keys = 4096;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
@@ -992,6 +1021,7 @@ int main(int argc, char** argv) {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
         test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
+        test_attend_prompt_row_independence(st);
         test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }

@@ -308,8 +308,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                                      w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
             }
             if (!use_q8)   // a prompt chunk: a block per row, no chunk scratch
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
-                                 w.att + (size_t) g0 * qd, stream_);
+                sdsa_attend_rows_prompt(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale,
+                                        sc, w.att + (size_t) g0 * qd, stream_);
         }
     };
     if (segs_.empty() || state == -1) {
@@ -569,7 +569,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             cudaStreamWaitEvent(stream_, join_ev_, 0);
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
-        } else {
+        } else if (half != 2) {   // a sliced block already finished its routed branch before the mixer
             moe_finish(w, b.moe, rows, true, w.routed);
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
