@@ -1,6 +1,6 @@
 // include/basalt/prefill/f16_gemm.hpp - the wide FP16 product of prompt processing on the FP16-accumulate tensor cores.
 //
-// Y[T, N] = X[T, K] . W[N, K]^T, X and W FP16.  On sm_89 GeForce cards the tensor cores run m16n8k16 slower with an FP32
+// Y[T, N] = X[T, K] . W[N, K]^T, X and W FP16.  On sm_89 the tensor cores run m16n8k16 slower with an FP32
 // accumulator, the form of cuBLAS's FP32-output products, than with an FP16 one.  Here they accumulate 64 columns in FP16 and
 // the block adds those partial sums in FP32.  A partial is rounded to 11 bits and the errors of K / 16 roundings average out, so over a row the error stays under that of the
 // BF16 rounding its rows leave with (8 bits).  A partial past FP16's range makes its sum non-finite: the block then runs

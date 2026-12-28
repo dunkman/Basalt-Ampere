@@ -260,8 +260,7 @@ void gemm(const uint16_t* X, const uint16_t* W, void* Y, Out out, int64_t T, int
     }
 }
 
-#else   // cuBLAS is faster on sm_86 at every shape of the test's --bench, sm_90 and later add FP32 as fast, sm_80 is
-        // not measured: no kernel is built
+#else   // built for sm_89 only: sm_90 and later add FP32 as fast, and sm_80/sm_86 use cuBLAS
 bool supported(const uint16_t*, const uint16_t*, const void*, Out, int64_t, int64_t, int64_t, int64_t) { return false; }
 void warm() {}
 void gemm(const uint16_t*, const uint16_t*, void*, Out, int64_t, int64_t, int64_t, int64_t, void*, bool) {
