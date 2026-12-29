@@ -1,0 +1,39 @@
+{
+  "submitter": "SVWebo",
+  "date": "2026-12-28",
+  "commit": "f81bbd5e3f",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 25.0,
+      "sm_mhz": 1912,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "12th Gen Intel Core i5-12400, 6 cores",
+  "ram_gbps": 39.2,
+  "os": "Linux",
+  "quant": "IQ4_XS",
+  "kv": "int8",
+  "prefill_16k_tps": 478.2,
+  "prefill_64k_tps": 1287.5,
+  "decode_tps": 153.1,
+  "decode_conv_tps": 92.4,
+  "decode_struct_tps": 200.9,
+  "decode_prose_tps": 84.6,
+  "accept_conv_pct": 64.5,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 61.2,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Pack: GSQ-RCO Q4_K_S GGUF with MTP and DFlash2 heads, converted to .basalt; its experts mix Q3_K, Q4_K and IQ4_XS, so the row says IQ4_XS."
+}
