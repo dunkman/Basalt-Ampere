@@ -13,6 +13,7 @@
 // entry must not depend on the window: the same entry alone, in a window and at another position is bitwise equal.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 
@@ -225,8 +226,20 @@ void cpu_pair(int gu, int d, std::mt19937& rng) {
     for (int t = 0; t < NT; ++t) { ffp[t] = ff[t].data(); op[t] = out[t].data(); }
     kc::native_gu_rows(f, e.blob.data(), ap.data(), NT, ffp.data(), 0, FF);
     bool same_ggml = true;   // gate/up rows and the down rows bit for bit what the ggml dot gives
+    // ggml's dot as the dispatched rows compute it: on AVX-512 without VNNI the NVFP4 rows are the AVX-512 build
+    // (cpu_avx512_base_ok), equal to ggml's AVX-512 dot, which ggml_get_type_traits_cpu does not pick there (AVX2).
+    const bool base512 = !kc::cpu_avx512_ok() && kc::cpu_avx512_base_ok();
+    auto dot_of = [&](int type) -> ggml_vec_dot_t {
+        if (base512 && type == GGML_TYPE_NVFP4)
+            return [](int n, float* s, size_t, const void* x, size_t, const void* y, size_t, int) {
+                float* o[1] = {s};
+                const void* a[1] = {y};
+                kc::nvfp4_512_down_rows_base((const uint8_t*) x, 0, n, 1.f, a, 1, o, 0, 1);
+            };
+        return ggml_get_type_traits_cpu((ggml_type) type)->vec_dot;
+    };
     {
-        const auto dot = ggml_get_type_traits_cpu((ggml_type) gu)->vec_dot;
+        const auto dot = dot_of(gu);
         for (int t = 0; t < NT; ++t)
             for (int r = 0; r < FF; r += 7) {
                 float g = 0, u = 0;
@@ -250,7 +263,7 @@ void cpu_pair(int gu, int d, std::mt19937& rng) {
     }
     kc::native_down_rows(f, e.blob.data(), hp.data(), NT, op.data(), 0, H);
     {
-        const auto dot = ggml_get_type_traits_cpu((ggml_type) d)->vec_dot;
+        const auto dot = dot_of(d);
         for (int t = 0; t < NT; ++t)
             for (int r = 0; r < H; r += 11) {
                 float s = 0;

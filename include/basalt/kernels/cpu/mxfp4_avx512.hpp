@@ -20,6 +20,14 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
 void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
 
+/// The same three without VNNI (`vpmaddubsw` + `vpmaddwd` in place of `vpdpbusd`), bitwise equal: callable where
+/// cpu_avx512_base_ok().
+bool mxfp4_512_fits_base(int n_embd, int n_ff) noexcept;
+void mxfp4_512_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
+                            const void* const* act, int nt, float* const* ff, int r0, int r1);
+void mxfp4_512_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                              float* const* out, int r0, int r1);
+
 /// Whether a W_down [n_embd][n_ff] can take the column-major layout below (n_embd a multiple of 64, n_ff of 32, both at
 /// most 16384). Plain C++ (expert_layout.cpp): every build has it, AVX-512 or not.
 bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept;

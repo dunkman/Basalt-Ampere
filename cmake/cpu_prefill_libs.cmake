@@ -101,10 +101,10 @@ endforeach()
 # one-pass static linking has no cycle to resolve)
 target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                          src/kernels/cpu/iq_novbmi_avx512.cpp
-                                         src/kernels/cpu/nvfp4_avx512.cpp
+                                         src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx512_base.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
-                                         src/kernels/cpu/mxfp4_avx512.cpp
+                                         src/kernels/cpu/mxfp4_avx512.cpp src/kernels/cpu/mxfp4_avx512_base.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
@@ -130,6 +130,9 @@ set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_
                             "${_isa_avx512_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_novbmi_flags}")
+# the same rows without VNNI, called behind cpu_avx512_base_ok()
+set_source_files_properties(src/kernels/cpu/nvfp4_avx512_base.cpp src/kernels/cpu/mxfp4_avx512_base.cpp
+                            PROPERTIES COMPILE_OPTIONS "${_isa_avx512_base_flags}")
 set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with the AVX-VNNI instructions and BMI2 (pdep for the grid indices), called only behind cpu_avxvnni_ok()

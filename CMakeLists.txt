@@ -152,6 +152,7 @@ if(MSVC)
   set_property(SOURCE src/kernels/cpu/expert_layout.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_REQUIRE_AVX512CD)
   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
   set(_isa_avx512_novbmi_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1")
+  set(_isa_avx512_base_flags "/arch:AVX512;-D__F16C__=1")
   set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1")
@@ -159,6 +160,8 @@ if(MSVC)
 else()
   set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
   set(_isa_avx512_novbmi_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mf16c;-mfma")
+  # AVX-512 without VNNI or VBMI: -mno-* keeps both out under a global -march=native too
+  set(_isa_avx512_base_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mno-avx512vnni;-mno-avx512vbmi;-mf16c;-mfma")
   # A per-feature -mavx2 does not disable AVX-512 inherited from a global -march=native. Keep every lower-ISA
   # file below EVEX: the compiler may otherwise use AVX-512 forms anywhere in the file, including its fallback code.
   set(_isa_avx2_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")

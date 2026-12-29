@@ -28,7 +28,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512, Neon };
+enum class Mode { Avx2Base, Avx2Vnni, Avx2Disp, Avx512, Avx512Base, Neon };
 
 const char* mode_name(Mode m) {
     switch (m) {
@@ -36,6 +36,7 @@ const char* mode_name(Mode m) {
         case Mode::Avx2Vnni: return "AVX2-vnni";
         case Mode::Avx2Disp: return "AVX2";
         case Mode::Avx512: return "AVX512";
+        case Mode::Avx512Base: return "AVX512-base";
         case Mode::Neon: return "NEON";
     }
     return "";
@@ -49,6 +50,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::mxfp4_256_gu_rows_vnni(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
+            case Mode::Avx512Base: cpu::mxfp4_512_gu_rows_base(w, stride, up, n, glu, act, nt, out, r0, r1); break;
             case Mode::Neon: cpu::mxfp4_neon_gu_rows(w, stride, up, n, glu, act, nt, out, r0, r1); break;
         }
     } else {
@@ -57,6 +59,7 @@ void run_mode(Mode m, bool gate, const uint8_t* w, size_t stride, size_t up, int
             case Mode::Avx2Vnni: cpu::mxfp4_256_down_rows_vnni(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx2Disp: cpu::mxfp4_256_down_rows(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Avx512: cpu::mxfp4_512_down_rows(w, stride, n, act, nt, out, r0, r1); break;
+            case Mode::Avx512Base: cpu::mxfp4_512_down_rows_base(w, stride, n, act, nt, out, r0, r1); break;
             case Mode::Neon: cpu::mxfp4_neon_down_rows(w, stride, n, act, nt, out, r0, r1); break;
         }
     }
@@ -785,14 +788,17 @@ void run_bench() {
                     bench_one("NEON", gate, Mode::Neon, nt, 1);
                     if (threads > 1) bench_one("NEON", gate, Mode::Neon, nt, threads);
                 } else {
-                    const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_novbmi_ok();
+                    const bool vnni = cpu::cpu_avxvnni_ok(), avx512 = cpu::cpu_avx512_novbmi_ok(),
+                               avx512b = cpu::cpu_avx512_base_ok();
                     bench_one("AVX2-base", gate, Mode::Avx2Base, nt, 1);
                     if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, 1);
                     if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, 1);
+                    if (avx512b) bench_one("AVX512-b", gate, Mode::Avx512Base, nt, 1);
                     if (threads > 1) {
                         bench_one("AVX2-base", gate, Mode::Avx2Base, nt, threads);
                         if (vnni) bench_one("AVX2-vnni", gate, Mode::Avx2Vnni, nt, threads);
                         if (avx512) bench_one("AVX512", gate, Mode::Avx512, nt, threads);
+                        if (avx512b) bench_one("AVX512-b", gate, Mode::Avx512Base, nt, threads);
                     }
                 }
             }
@@ -823,6 +829,7 @@ int main(int argc, char** argv) {
         modes = {Mode::Avx2Base, Mode::Avx2Disp};
         if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Vnni);
         if (cpu::cpu_avx512_novbmi_ok()) modes.push_back(Mode::Avx512);
+        if (cpu::cpu_avx512_base_ok()) modes.push_back(Mode::Avx512Base);
     }
 
     int bad = 0;
