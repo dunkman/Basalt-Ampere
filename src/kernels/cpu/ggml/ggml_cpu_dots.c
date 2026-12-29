@@ -4,8 +4,8 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp), with the other instruction
 // sets stripped.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
 //
-// Built twice, with AVX2 and with AVX-512 flags, each with its own name for ggml_get_type_traits_cpu; the
-// dispatcher in ggml_cpu_dispatch.cpp picks one at run time.
+// Built with AVX2, with AVX-512 and with AVX-512 flags without VNNI/VBMI, each with its own name for
+// ggml_get_type_traits_cpu; the dispatcher in ggml_cpu_dispatch.cpp picks one at run time.
 #define GGML_COMMON_DECL_C
 #define GGML_COMMON_IMPL_C
 #include "basalt/ggml/ggml_common.h"

@@ -83,11 +83,12 @@ set_target_properties(ggml_quants PROPERTIES C_STANDARD 11 C_EXTENSIONS ON POSIT
 # and the single rounding gives other ties than the build without it: the Q8_K reference then differs from the AVX2
 # quantizer it is the parity reference for (native_expert_parity_q8k_quant). Keep the rounding of the baseline build.
 target_compile_options(ggml_quants PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
-# The CPU dot products are built for AVX2 and for AVX-512, each with its own name for the table lookup;
-# ggml_cpu_dispatch.cpp picks one at run time (cpu_avx512_ok / cpu_avx2_ok).
+# The CPU dot products are built for AVX2, for AVX-512 and for AVX-512 without VNNI/VBMI, each with its own name for the
+# table lookup; ggml_cpu_dispatch.cpp picks one at run time (cpu_avx512_ok / cpu_avx512_base_ok / cpu_avx2_ok).
 set(_ggml_dots_avx2_flags ${_isa_avx2_flags})
 set(_ggml_dots_avx512_flags ${_isa_avx512_flags})
-foreach(_isa avx2 avx512)
+set(_ggml_dots_avx512base_flags ${_isa_avx512_base_flags})
+foreach(_isa avx2 avx512 avx512base)
   add_library(ggml_dots_${_isa} OBJECT src/kernels/cpu/ggml/ggml_cpu_dots.c)
   target_include_directories(ggml_dots_${_isa} PRIVATE include src/kernels/cpu/ggml)
   target_compile_options(ggml_dots_${_isa} PRIVATE ${_ggml_dots_${_isa}_flags})
@@ -101,10 +102,10 @@ endforeach()
 # one-pass static linking has no cycle to resolve)
 target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                          src/kernels/cpu/iq_novbmi_avx512.cpp
-                                         src/kernels/cpu/nvfp4_avx512.cpp
+                                         src/kernels/cpu/nvfp4_avx512.cpp src/kernels/cpu/nvfp4_avx512_base.cpp
                                          src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/nvfp4_avx2_vnni.cpp
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
-                                         src/kernels/cpu/mxfp4_avx512.cpp
+                                         src/kernels/cpu/mxfp4_avx512.cpp src/kernels/cpu/mxfp4_avx512_base.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
@@ -114,7 +115,8 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/exl3_avx2_vnni.cpp src/kernels/cpu/exl3_avx512.cpp
                                          src/kernels/cpu/stq_pair_cpu.cpp src/kernels/cpu/stq_pair_avx2.cpp
                                          src/kernels/cpu/stq_pair_avx2_vnni.cpp src/kernels/cpu/stq_pair_avx512.cpp
-                                         $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
+                                         $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>
+                                         $<TARGET_OBJECTS:ggml_dots_avx512base>)
 # the i-quant rows also use BMI2 (pdep/pext for the sign masks; cpu_avx512_ok requires it). MSVC compiles the
 # intrinsics without a switch.
 if(MSVC)
@@ -130,6 +132,9 @@ set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_
                             "${_isa_avx512_flags}")
 set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_novbmi_flags}")
+# the same rows without VNNI, called behind cpu_avx512_base_ok()
+set_source_files_properties(src/kernels/cpu/nvfp4_avx512_base.cpp src/kernels/cpu/mxfp4_avx512_base.cpp
+                            PROPERTIES COMPILE_OPTIONS "${_isa_avx512_base_flags}")
 set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same rows with the AVX-VNNI instructions and BMI2 (pdep for the grid indices), called only behind cpu_avxvnni_ok()

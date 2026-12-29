@@ -85,6 +85,19 @@ bool cpu_avx512_novbmi_ok() {
     return ok;
 }
 
+bool cpu_avx512_base_ok() {
+    static const bool ok = [] {
+        if (cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;
+        if ((platform::xgetbv0() & 0xE6) != 0xE6) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        // F, DQ, CD, BW, VL; CD covers MSVC's /arch:AVX512.
+        constexpr unsigned ebx_required = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
+        return (r[1] & ebx_required) == ebx_required;
+    }();
+    return ok;
+}
+
 bool cpu_avxvnni_ok() {
     static const bool ok = [] {
         if (!cpu_avx2_ok()) return false;

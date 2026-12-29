@@ -146,9 +146,9 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
     for (auto& v : x) v = nd(rng);
     // (1) the dots
     {
-        // x86-64: the AVX2 table always (the engine's floor there), the AVX-512 one where the CPU has it; Arm64: NEON
-        const ggml_type_traits_cpu* isa[2] = {nullptr, nullptr};
-        const char* name[2] = {"avx2", "avx512"};
+        // x86-64: the AVX2 table always (the engine's floor there), the AVX-512 ones where the CPU has them; Arm64: NEON
+        const ggml_type_traits_cpu* isa[3] = {nullptr, nullptr, nullptr};
+        const char* name[3] = {"avx2", "avx512", "avx512 base"};
         if constexpr (basalt::platform::kArm64) {
             isa[0] = ggml_get_type_traits_cpu_neon(GGML_TYPE_NVFP4);
             name[0] = "neon";
@@ -156,13 +156,14 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
         } else {
             isa[0] = ggml_get_type_traits_cpu_avx2(GGML_TYPE_NVFP4);
             isa[1] = cpu::cpu_avx512_ok() ? ggml_get_type_traits_cpu_avx512(GGML_TYPE_NVFP4) : nullptr;
+            isa[2] = cpu::cpu_avx512_base_ok() ? ggml_get_type_traits_cpu_avx512base(GGML_TYPE_NVFP4) : nullptr;
         }
         std::vector<uint8_t> xq(ggml_row_size(GGML_TYPE_Q8_0, H)), hq(ggml_row_size(GGML_TYPE_Q8_0, FF));
         std::vector<float> h(FF);
         for (auto& v : h) v = 0.05f * nd(rng);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, x.data(), xq.data(), 0, 1, H);
         ggml_quantize_chunk(GGML_TYPE_Q8_0, h.data(), hq.data(), 0, 1, FF);
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             if (isa[i] == nullptr) {
                 if (i == 0 || basalt::platform::kX86) std::printf("          nvfp4 %s dot: not on this CPU\n", name[i]);
                 continue;
@@ -435,7 +436,8 @@ std::vector<IsaTable> isa_tables() {
         return {{"neon", ggml_get_type_traits_cpu_neon, cpu::cpu_neon_ok()}};
     } else {
         return {{"avx2", ggml_get_type_traits_cpu_avx2, cpu::cpu_avx2_ok()},
-                {"avx512", ggml_get_type_traits_cpu_avx512, cpu::cpu_avx512_ok()}};
+                {"avx512", ggml_get_type_traits_cpu_avx512, cpu::cpu_avx512_ok()},
+                {"avx512 base", ggml_get_type_traits_cpu_avx512base, cpu::cpu_avx512_base_ok()}};
     }
 }
 

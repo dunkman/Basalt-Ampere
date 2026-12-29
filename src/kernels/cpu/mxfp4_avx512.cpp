@@ -6,8 +6,16 @@
 // blocks with one `vpdpbusd` and one `vfmadd231ps`.  Low 256 bits hold ggml's `accum1`, high 256 bits hold `accum2`,
 // and the final reduction folds them with the same `hsum_float_8(accum1 + accum2)` as `ggml_vec_dot_mxfp4_q8_0`,
 // so every output float is bitwise identical to ggml's single-token dot.
+// mxfp4_avx512_base.cpp includes this file to build the same rows without VNNI, under `_base` names.
+#ifndef BASALT_FP4_512_EXPORT
+#define BASALT_FP4_512_VNNI 1
+#define BASALT_FP4_512_EXPORT(name) name
+#endif
+
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#if BASALT_FP4_512_VNNI   // the sector and sparse rows have one build
 #include "sectors/down.hpp"
+#endif
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
 
@@ -23,6 +31,16 @@
 
 namespace basalt::kernels::cpu {
 namespace {
+
+// Four-wise int32 sums of |weight| bytes (at most 12) times signed activation bytes. A byte pair sums to at most
+// 2 * 12 * 128 = 3072 in magnitude, so `vpmaddubsw` never saturates and both forms give the same integers.
+inline __m512i dot4(__m512i u, __m512i s) {
+#if BASALT_FP4_512_VNNI
+    return _mm512_dpbusd_epi32(_mm512_setzero_si512(), u, s);
+#else
+    return _mm512_madd_epi16(_mm512_maddubs_epi16(u, s), _mm512_set1_epi16(1));
+#endif
+}
 
 // E8M0 half-scales as ggml's dot decodes them (GGML_CPU_E8M0_TO_FP32_HALF). Built at compile time so no static
 // constructor runs in an AVX-512 translation unit before CPUID probing.
@@ -121,7 +139,7 @@ inline void rows_dot(const block_mxfp4* const* w, int npairs, const TokPair512* 
             const __m512 d = tk[t].d;
             for (int k = 0; k < R; ++k) {
                 const __m512i sa = _mm512_mask_sub_epi8(a, negative[k], zero, a);
-                const __m512i p = _mm512_dpbusd_epi32(zero, aw[k], sa);
+                const __m512i p = dot4(aw[k], sa);
                 acc[k][t] = _mm512_fmadd_ps(_mm512_mul_ps(d, ws[k]), _mm512_cvtepi32_ps(p), acc[k][t]);
             }
         }
@@ -186,6 +204,7 @@ void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* ac
     }
 }
 
+#if BASALT_FP4_512_VNNI
 // ---- sparse W_down over the column-major layout (mxfp4_permute_down_colmajor) ----
 // A W_down [n_embd][n_ff] in groups of 32 columns, each n_embd * 17 bytes: the n_embd rows' E8M0 scales of the group's
 // block, then its 32 columns of n_embd / 2 bytes. In column j, byte ch * 32 + k holds the 4-bit code of row ch * 64 + k
@@ -427,16 +446,18 @@ void sparse_down_64(const uint8_t* w, int n_embd, int n_ff, const float* const* 
         }
     }
 }
+#endif
 
 }  // namespace
 
-bool mxfp4_512_fits(int n_embd, int n_ff) noexcept {
+bool BASALT_FP4_512_EXPORT(mxfp4_512_fits)(int n_embd, int n_ff) noexcept {
     return n_embd > 0 && n_ff > 0 && n_embd % (2 * QK_MXFP4) == 0 && n_ff % (2 * QK_MXFP4) == 0 && n_embd <= kMaxN &&
            n_ff <= kMaxN;
 }
 
-void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
-                       const void* const* act, int nt, float* const* ff, int r0, int r1) {
+void BASALT_FP4_512_EXPORT(mxfp4_512_gu_rows)(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                                              const SwiGlu& glu, const void* const* act, int nt, float* const* ff,
+                                              int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
@@ -455,8 +476,8 @@ void mxfp4_512_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
     }
 }
 
-void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                         int r0, int r1) {
+void BASALT_FP4_512_EXPORT(mxfp4_512_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
+                                                int nt, float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kMaxT) {
         const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
@@ -475,6 +496,7 @@ void mxfp4_512_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     }
 }
 
+#if BASALT_FP4_512_VNNI
 void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
@@ -500,5 +522,6 @@ void mxfp4_512_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff,
         }
     }
 }
+#endif
 
 }  // namespace basalt::kernels::cpu

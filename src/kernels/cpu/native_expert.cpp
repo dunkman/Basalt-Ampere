@@ -415,6 +415,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // only: an AVX-512 CPU keeps the ggml dot for it.
     static const bool avx512 = cpu_avx512_ok();
     static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
+    static const bool avx512_base = cpu_avx512_base_ok();   // the rows without VNNI, after the builds that use it
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     static const bool cpu512 = avx512;
@@ -501,6 +502,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
+    if (avx512_base && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_512_fits_base((int) f.n_embd, (int) f.n_ff)) {
+        nvfp4_512_gu_rows_base(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
+        return;
+    }
     // The same on AVX2 CPUs, bitwise equal per token to the AVX2 ggml dot.
     if (!avx512 && avx2 && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
@@ -509,6 +514,10 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // MXFP4 multi-token AVX-512 / AVX2 / AVX-VNNI / NEON kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
     if (avx512_novbmi && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
+        return;
+    }
+    if (avx512_base && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits_base((int) f.n_embd, (int) f.n_ff)) {
+        mxfp4_512_gu_rows_base(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
     if (avx2 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
@@ -554,6 +563,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     static const bool avx512 = cpu_avx512_ok();
     static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
+    static const bool avx512_base = cpu_avx512_base_ok();   // the rows without VNNI, after the builds that use it
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
@@ -583,12 +593,20 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
+    if (avx512_base && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits_base((int) f.n_embd, (int) f.n_ff)) {
+        nvfp4_512_down_rows_base(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
+        return;
+    }
     if (!avx512 && avx2 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
     if (avx512_novbmi && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
+    if (avx512_base && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits_base((int) f.n_embd, (int) f.n_ff)) {
+        mxfp4_512_down_rows_base(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
     if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {

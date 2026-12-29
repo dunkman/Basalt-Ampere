@@ -72,6 +72,9 @@ struct ExpertLayout {
 bool cpu_avx512_ok();
 /// The VBMI-free AVX-512 kernels (IQ no-VBMI gate/up, EXL3, STQ PAIR1, MXFP4) require VNNI and BMI2, but no VBMI.
 bool cpu_avx512_novbmi_ok();
+/// AVX-512 with neither VNNI nor VBMI required (F, BW, VL, DQ, CD, and the AVX2 floor). The NVFP4 and MXFP4 expert rows
+/// (the `_base` functions) and the ggml dot products have such a build, used where the probes above turn the CPU away.
+bool cpu_avx512_base_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and the ggml dot products).
 bool cpu_avx2_ok();
