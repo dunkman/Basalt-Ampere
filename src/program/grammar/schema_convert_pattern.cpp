@@ -1,6 +1,8 @@
 // src/program/grammar/schema_convert_pattern.cpp - regex pattern to GBNF rule, excluded-string tries, $ref resolution.
 #include "schema_convert_internal.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 namespace {
@@ -83,13 +85,15 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
         std::vector<literal_or_rule> seq;
 
         auto get_dot = [&]() {
-            std::string rule;
+            CharSet cs;
             if (dotall) {
-                rule = "[\\U00000000-\\U0010FFFF]";
+                cs.add(0, 0x10FFFF);
             } else {
-                rule = "[^\\x0A\\x0D]";
+                cs.add(0, 0x09);
+                cs.add(0x0B, 0x0C);
+                cs.add(0x0E, 0x10FFFF);
             }
-            return add_rule("dot", rule);
+            return add_rule("dot", charset_to_gbnf(cs));
         };
 
         // Joins the sequence, merging consecutive literals together.
@@ -179,7 +183,6 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 // neighbouring member into an unintended range.
                 bool prev_was_shorthand = false;
                 bool prev_single = false;
-                bool has_shorthand = false;
                 bool has_negated_shorthand = false;
                 uint32_t prev_cp = 0;
                 while (i < length && sub_pattern[i] != ']') {
@@ -190,7 +193,6 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                             const char members = negated ? static_cast<char>(next + 32) : next;
                             if (!negated) square_brackets += shorthand_members(members);
                             cs.unite(shorthand_set(members, negated));
-                            has_shorthand = true;
                             has_negated_shorthand |= negated;
                             i += 2;
                             prev_was_shorthand = true;
@@ -257,7 +259,7 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                 if (negated) cs.negate();
                 // Keep the legacy spelling for plain sets. A negated shorthand or a set containing JSON
                 // specials needs the code-point renderer for correct complement and escape alternatives.
-                seq.emplace_back(has_shorthand && (negated || has_negated_shorthand || cs.has_json_specials())
+                seq.emplace_back(cs.has_json_specials() || has_negated_shorthand
                                      ? charset_to_gbnf(cs) : square_brackets, false);
                 last_quantified = false;
             } else if (c == '|') {
@@ -343,37 +345,26 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         continue;
                     }
                     if (escaped_in_regexps_but_not_in_literals(next)) {
-                        atom += next;
+                        atom = json_encode_literal((unsigned char) next);
                         i += 2;
                     } else {
                         auto escape_length = gbnf_escape_length(sub_pattern, i);
                         if (escape_length == 0) {
                             throw unsupported_pattern("unsupported escape: " + sub_pattern.substr(i, 2));
                         }
-                        atom = sub_pattern.substr(i, escape_length);
+                        uint32_t cp = class_escape_cp(sub_pattern, i);
+                        // JSON specials must match as their JSON escape; other escapes keep their text
+                        atom = (cp == '"' || cp == '\\' || cp < 0x20) ? json_encode_literal(cp)
+                                                                       : sub_pattern.substr(i, escape_length);
                         i += escape_length;
                     }
                 } else if (c == '"') {
-                    atom = "\\\"";
+                    atom = json_encode_literal('"');
                     i++;
                 } else if (non_literal(c)) {
                     throw unsupported_pattern(std::string("unsupported character: ") + c);
                 } else {
-                    unsigned char uc = (unsigned char) c;
-                    size_t clen = uc < 0x80 ? 1 : (uc >> 5) == 6 ? 2 : (uc >> 4) == 14 ? 3 : (uc >> 3) == 30 ? 4 : 0;
-                    if (clen == 0 || i + clen > length) throw invalid_pattern("invalid UTF-8 in pattern");
-                    uint32_t cp = clen == 1 ? uc : uc & (0xFFu >> (clen + 1));
-                    for (size_t k = 1; k < clen; ++k) {
-                        unsigned char d = (unsigned char) sub_pattern[i + k];
-                        if ((d & 0xC0) != 0x80) throw invalid_pattern("invalid UTF-8 in pattern");
-                        cp = (cp << 6) | (d & 0x3F);
-                    }
-                    static constexpr uint32_t kMinCp[5] = {0, 0, 0x80, 0x800, 0x10000};
-                    if (cp < kMinCp[clen] || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-                        throw invalid_pattern("invalid UTF-8 in pattern");
-                    }
-                    atom = clen == 1 ? gbnf_escape_ctl(std::string(1, c)) : sub_pattern.substr(i, clen);
-                    i += clen;
+                    atom = json_encode_literal(pattern_cp(sub_pattern, i));
                 }
                 seq.emplace_back(std::move(atom), true);
                 last_quantified = false;
@@ -417,8 +408,14 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
         return out.str();
     }
 
+    static constexpr size_t kMaxNotStringsDepth = 256;
+    static constexpr size_t kMaxNotStringsNodes = 4096;
+    if (trie.nodes.size() > kMaxNotStringsNodes)
+        throw std::invalid_argument("schema property names in additionalProperties exclusion exceed complexity limit");
     out << "[\"] ( ";
-    std::function<void(size_t, bool, int)> walk = [&](size_t idx, bool after_bs, int hex_rem) {
+    std::function<void(size_t, bool, int, size_t)> walk = [&](size_t idx, bool after_bs, int hex_rem, size_t depth) {
+        if (depth > kMaxNotStringsDepth)
+            throw std::invalid_argument("schema property names in additionalProperties exclusion exceed complexity limit");
         const auto& node = trie.nodes[idx];
         std::string rejects;
         bool has_backslash_child = false;
@@ -436,19 +433,19 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
             out << "[" << c << "]";
             if (!after_bs && hex_rem == 0 && cp == '\\') {
                 out << " (";
-                walk(child, true, 0);
+                walk(child, true, 0, depth + 1);
                 out << ")";
             } else if (after_bs && cp == 'u') {
                 out << " (";
-                walk(child, false, 4);
+                walk(child, false, 4, depth + 1);
                 out << ")";
             } else if (hex_rem > 1) {
                 out << " (";
-                walk(child, false, hex_rem - 1);
+                walk(child, false, hex_rem - 1, depth + 1);
                 out << ")";
             } else if (!trie.nodes[child].children.empty()) {
                 out << " (";
-                walk(child, false, 0);
+                walk(child, false, 0, depth + 1);
                 out << ")";
                 if (trie.nodes[child].pattern < 0) out << "?";
             } else {
@@ -487,7 +484,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
             }
         }
     };
-    walk(0, false, 0);
+    walk(0, false, 0, 0);
 
     out << " )";
     if (trie.nodes[0].pattern < 0) out << "?";

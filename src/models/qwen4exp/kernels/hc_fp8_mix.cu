@@ -290,10 +290,11 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    scratch_base(true);
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (!scratch_base(true)) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
 }
 
 bool hc_fp8_mix_has(const void* w) {
@@ -346,6 +347,8 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
 }
 
 }  // namespace hc_fp8_mix_internal
+
+std::uint64_t hc_fp8_mix_scratch_bytes() { return (std::uint64_t) (kSlots * kSlotBytes); }
 
 }  // namespace basalt::kernels
 #else
@@ -684,10 +687,29 @@ __global__ void __launch_bounds__(32 * kAdaUpWarps) ada_up_mix_fp8_kernel(const 
 }
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    ada_scratch(true);
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    int dev = 0;
+    cudaGetDevice(&dev);
     std::lock_guard<std::mutex> lock(g_mu);
+    AdaScratch& s = g_ada_scratch[dev];
+    if (s.normalized == nullptr) {
+        const std::size_t norm_bytes = (std::size_t) kAdaMaxColumns * kAdaTotal * sizeof(Bf);
+        const std::size_t lo_bytes = (std::size_t) kAdaMaxColumns * kAdaRank * sizeof(float);
+        char* base = nullptr;
+        if (cudaMalloc(&base, norm_bytes + lo_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        s.normalized = reinterpret_cast<Bf*>(base);
+        s.lo = reinterpret_cast<float*>(base + norm_bytes);
+    }
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
+}
+
+std::uint64_t hc_fp8_mix_scratch_bytes() {
+    return (std::uint64_t) kAdaMaxColumns *
+           ((std::uint64_t) kAdaTotal * sizeof(Bf) + (std::uint64_t) kAdaRank * sizeof(float));
 }
 
 bool hc_fp8_mix_has(const void* w) {

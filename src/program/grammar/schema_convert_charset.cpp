@@ -211,6 +211,26 @@ CharSet shorthand_set(char c, bool negated) {
     return s;
 }
 
+// The JSON encoding of one decoded character as GBNF string content: raw UTF-8 for printable characters
+// other than the quote and backslash, the short escapes, and \u00XX for the remaining control bytes.
+std::string json_encode_literal(uint32_t cp) {
+    switch (cp) {
+        case '"': return "\\\\\\\"";
+        case '\\': return "\\\\\\\\";
+        case 0x08: return "\\\\b";
+        case 0x09: return "\\\\t";
+        case 0x0A: return "\\\\n";
+        case 0x0C: return "\\\\f";
+        case 0x0D: return "\\\\r";
+        default: break;
+    }
+    if (cp < 0x20) {
+        static const char* hexd = "0123456789abcdef";
+        return std::string("\\\\u00") + hexd[cp >> 4] + hexd[cp & 0xF];
+    }
+    return cpt_to_utf8(cp);
+}
+
 // One atom matching the JSON encoding of one character of the set. Raw printable characters stay in a
 // class; JSON short escapes and \uXXXX alternatives are joined with it when needed.
 std::string charset_to_gbnf(const CharSet& s) {

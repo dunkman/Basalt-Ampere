@@ -53,12 +53,21 @@ bool fp8_held(const std::string& name, int64_t lb, int64_t le) {
     const int64_t l = std::atoll(name.c_str() + 4);
     return l >= lb && l < le;
 }
-// queue the copy's reads into `at`; with `register_copy`, register it with hc_fp8 (keyed by its codes)
-void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads, bool register_copy) {
+// Queue the copy's reads into `at`; optionally register it with hc_fp8 (keyed by its codes).
+bool fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads, bool register_copy, std::string& err) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "hc_fp8: cannot query current CUDA device";
+        return false;
+    }
+    if (register_copy &&
+        !basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)))) {
+        err = "hc_fp8: no VRAM for the reads' scratch on CUDA" + std::to_string(dev);
+        return false;
+    }
     LoadItem it;
-    it.file = reads.file(c.path);
+    it.file = reads.file(c.path, c.file);
     it.off = c.codes;
     it.bytes = (uint64_t) c.rows * c.cols;
     it.dev = at;
@@ -68,8 +77,7 @@ void fp8_read_into(const HcFp8Copy& c, uint8_t* at, LoadPlan& reads, bool regist
     it.bytes = (uint64_t) c.rows * 2;
     it.dev = at + fp8_codes_room(c);
     reads.add(it);
-    if (register_copy)
-        basalt::kernels::hc_fp8_mix_register(at, at, (const uint16_t*) (at + fp8_codes_room(c)));
+    return true;
 }
 }  // namespace
 
@@ -84,20 +92,28 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
                   [[maybe_unused]] const uint8_t* image, [[maybe_unused]] std::vector<std::function<bool(std::string&)>>* after) {
     const uint64_t bytes = hc_fp8_bytes(lb, le);
 #if BASALT_CUDA_CC >= 89
-    if (at == nullptr && bytes > 0 && cudaMalloc((void**) &at, bytes) != cudaSuccess) {
-        cudaGetLastError();
-        err = "hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices";
-        return false;
+    uint8_t* owned = nullptr;
+    if (at == nullptr && bytes > 0) {
+        if (cudaMalloc((void**) &owned, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "hc_fp8: no room for " + std::to_string(bytes >> 20) + " MiB of FP8 hyper-connection matrices";
+            return false;
+        }
+        at = owned;
     }
     for (const auto& [name, c] : hc_fp8_all()) {
         if (name.rfind("mtp.", 0) == 0) continue;
         uint8_t* codes = nullptr;
         if (fp8_held(name, lb, le)) {
             codes = at;
-            fp8_read_into(c, codes, reads, true);
+            if (!fp8_read_into(c, codes, reads, true, err)) {
+                if (owned != nullptr) (void) cudaFree(owned);
+                return false;
+            }
             at += fp8_room(c);
         }
         if (!wt.add_fp8(name, c.cols, c.rows, codes, codes ? codes + fp8_codes_room(c) : nullptr)) {
+            if (owned != nullptr) (void) cudaFree(owned);
             err = "hc_fp8: " + name + " is in the dense pool too";
             return false;
         }
@@ -136,7 +152,7 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
             }
             continue;
         }
-        fp8_read_into(c, walk, reads, false);
+        if (!fp8_read_into(c, walk, reads, false, err)) return false;
         jobs.push_back(Job{name, c.rows, c.cols, walk, (const uint16_t*) (walk + fp8_codes_room(c)), nullptr});
         walk += fp8_room(c);
         bf16_bytes += (uint64_t) c.rows * c.cols * 2;
@@ -159,7 +175,10 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
             err = "hc_fp8: " + j.name + " is in the dense pool too";
             return false;
         }
-        basalt::kernels::hc_fp8_mix_register(j.out, j.codes, j.scales);
+        if (!basalt::kernels::hc_fp8_mix_register(j.out, j.codes, j.scales)) {
+            err = "hc_fp8: no VRAM for the BF16 reads' scratch";
+            return false;
+        }
     }
     int dev = 0;
     cudaGetDevice(&dev);
@@ -195,10 +214,14 @@ const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPla
     const HcFp8Copy* c = hc_fp8_find(name, rows, cols);
     uint8_t* at = nullptr;
     if (c == nullptr || cudaMalloc((void**) &at, fp8_room(*c)) != cudaSuccess) {
-        cudaGetLastError();
+        (void) cudaGetLastError();
         return nullptr;
     }
-    fp8_read_into(*c, at, reads, true);
+    std::string err;
+    if (!fp8_read_into(*c, at, reads, true, err)) {
+        (void) cudaFree(at);
+        return nullptr;
+    }
     return at;
 }
 

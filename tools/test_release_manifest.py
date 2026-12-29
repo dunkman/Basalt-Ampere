@@ -18,16 +18,30 @@ def test_package_includes_bench_device_helper(tmp_path, windows):
     (tmp_path / "bin").mkdir()
     for name in set(package.EXECUTABLES) | {"basalt-device"}:
         (tmp_path / "bin" / (name + suffix)).touch()
-    for rel in package.FILES + package.TOOLS:
+    extra = package.WINDOWS_TOOLS if windows else ()
+    for rel in package.FILES + package.TOOLS + extra:
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     for tree in package.TREES:
         (tmp_path / tree).mkdir(parents=True, exist_ok=True)
 
-    executables = {rel for _, rel, exe in package.members(tmp_path, windows) if exe}
+    members = package.members(tmp_path, windows)
+    executables = {rel for _, rel, exe in members if exe}
+    archived = {rel for _, rel, _ in members}
     assert f"bin/basalt-bench{suffix}" in executables
     assert f"bin/basalt-device{suffix}" in executables
+    for rel in extra:
+        assert rel in archived
+
+
+def test_container_image_ships_every_release_tree():
+    dockerfile = (Path(__file__).parents[1] / "Dockerfile").read_text(encoding="utf-8").replace("\\\n", "")
+    copied = {src for line in dockerfile.splitlines() if line.startswith("COPY --from=builder ") for src in line.split()[2:-1]}
+    readable = dockerfile.split("chmod -R a+rX,go-w ")[1].split("&&")[0].split()
+    trees = {tree.split("/")[0] for tree in package.TREES}
+    assert {f"/opt/basalt/{tree}" for tree in trees} <= copied
+    assert trees <= set(readable)
 
 
 def folder(tmp_path):

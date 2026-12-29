@@ -113,7 +113,6 @@ bool PromptPath::open_peer_run() {
         pr_.eb.bounds = (int32_t*) pa((size_t) (NE + 1) * 4);
         pr_.eb.tok = (int32_t*) pa((size_t) P * 4);
         pr_.eb.dst = (int32_t*) pa((size_t) P * 4);
-        pr_.eb.exp = (int32_t*) pa((size_t) P * 4);
         pr_.eb.blk = (int32_t*) pa((size_t) (NE + 1) * 4);
         pr_.eb.xq_h = pa(mx::act_bytes(P, g.n_ff_exp));
         pr_.up = (const void**) pa((size_t) NL * NE * sizeof(void*));
