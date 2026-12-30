@@ -368,7 +368,7 @@ bool qsa_kv_int8();
 /// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
 void qsa_set_kv_fp4(bool enabled);
 bool qsa_kv_fp4();
-/// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
+/// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell (supports --kv-resident streaming).
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.

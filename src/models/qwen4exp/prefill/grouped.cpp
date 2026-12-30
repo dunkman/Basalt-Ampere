@@ -62,7 +62,14 @@ size_t carve_stage_pool(uint8_t* base, size_t off, const core::QsaState& q0, con
     };
     const size_t rows = (size_t) n_pages * (size_t) s.n_head_kv * (size_t) s.page_size;
     st = basalt::kernels::KvHostPools{};
-    if (q0.kv_k8v5) {
+    if (q0.kv_hybrid) {
+        const size_t cb = rows * (size_t) s.head_dim;
+        const size_t sb = rows * (size_t) (s.head_dim / 64) * sizeof(uint16_t);
+        const size_t vb = rows * basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+        st.k_q = reinterpret_cast<int8_t*>(take(cb));
+        st.k_scale = reinterpret_cast<uint16_t*>(take(sb));
+        st.v_q4 = take(vb);
+    } else if (q0.kv_k8v5) {
         st.k_q80 = take(rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim));
         st.v_q51 = take(rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim));
     } else if (q0.kv_q4) {
