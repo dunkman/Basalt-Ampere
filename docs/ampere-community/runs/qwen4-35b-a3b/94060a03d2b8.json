@@ -1,0 +1,38 @@
+{
+  "submitter": "firetussin",
+  "date": "2026-12-30",
+  "commit": "f87b2c9bad",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 12.4,
+      "sm_mhz": 1942,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "Intel Xeon W-2145, 8 cores",
+  "ram_gbps": 72.9,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3444.8,
+  "prefill_64k_tps": 4091.4,
+  "decode_tps": 191.8,
+  "decode_conv_tps": 126.6,
+  "decode_struct_tps": 237.0,
+  "decode_prose_tps": 112.8,
+  "accept_conv_pct": 58.8,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 51.0,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
