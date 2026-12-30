@@ -1,0 +1,38 @@
+{
+  "submitter": "firetussin",
+  "date": "2026-12-29",
+  "commit": "353371a61f",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3090",
+      "vram_gib": 24,
+      "power_w": 420,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 25.5,
+      "sm_mhz": 1920,
+      "mem_mhz": 9501
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 5900X, 12 cores",
+  "ram_gbps": 45.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7611.8,
+  "prefill_64k_tps": 7953.1,
+  "decode_tps": 417.5,
+  "decode_conv_tps": 257.3,
+  "decode_struct_tps": 528.1,
+  "decode_prose_tps": 229.9,
+  "accept_conv_pct": 56.9,
+  "accept_struct_pct": 92.3,
+  "accept_prose_pct": 51.0,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
