@@ -35,5 +35,5 @@
   "draft_len_struct": 6.8,
   "draft_len_prose": 1.7,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "RTX 3060 12GB LXC. Production uses --resident-experts --ple-io ram --expert-cache 2048 (79 tok/s, 3100 t/s prefill). Community preset: all experts via mmap, 0 VRAM cache slots."
+  "notes": "Heretic-v3 IQ4_XS+MTP finetune, RTX 3060 12GB LXC. Production: --resident-experts --expert-cache 2048 --ple-io ram --drafter dflash2 --spec 8."
 }
