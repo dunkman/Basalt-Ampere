@@ -85,7 +85,7 @@ class RouterQueue:
                     # while a card that reads nothing has room
                     preferred = candidate
             turn.replica = least
-            if preferred is not None and self._affinity_takes(preferred, least):
+            if preferred is not None and self._affinity_takes(preferred, least, getattr(turn.svc, "pool_balance", None)):
                 turn.replica = preferred
             if turn.session:
                 if new_session:
@@ -110,10 +110,11 @@ class RouterQueue:
         if turn.svc in self.active:
             self.active.move_to_end(turn.svc)          # the most recently used
 
-    def _affinity_takes(self, preferred, least) -> bool:
-        """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
-        while it has a free slot; once it is full the turn goes to a sibling with room. A turn is granted only while
-        some replica has room (`_has_slot`), so it is never bound to a full card while another one idles."""
+    def _affinity_takes(self, preferred, least, balance=None) -> bool:
+        """A warm replica keeps a turn while it has room, subject to the optional request-count gap.
+        Once full it yields to a sibling with room, as guaranteed by `_has_slot`."""
+        if balance is not None and self.in_flight[preferred] - self.in_flight[least] > balance:
+            return False
         if self.in_flight[preferred] < self._replica_slots(preferred):
             return True
         return self.in_flight[least] >= self._replica_slots(least)

@@ -286,6 +286,35 @@ class PoolRouting(Base):
         self.assertIs(followup.replica, primary)  # idle again: the prefix stays with the replica that grew it
         self.router.leave(followup)
 
+    def test_pool_balance_limits_the_load_skew_of_a_shared_prompt(self):
+        primary, replica = self.router.pools[self.svcs["A"]]
+        primary.engine.batch = replica.engine.batch = 4
+        for balance, expected in ((None, [primary] * 4), (0, [primary, replica, primary, replica]),
+                                  (1, [primary, primary, replica])):
+            with self.subTest(balance=balance):
+                primary.pool_balance = balance
+                head = f"{balance}: " + "Shared system prompt and tool definitions. " * 128
+                turns = []
+                try:
+                    for n in range(len(expected)):
+                        turn = self.router.join(primary, generation=True, prefix=head + f"Task {n}")
+                        turns.append(turn)
+                        self.assertTrue(self.router.wait(turn, 5))
+                    self.assertEqual([t.replica for t in turns], expected)
+                finally:
+                    for turn in turns:
+                        self.router.leave(turn)
+
+    def test_pool_balance_is_a_whole_number(self):
+        from serve.config import build_parser
+        parser = build_parser()
+        self.assertIsNone(parser.parse_args([]).pool_balance)
+        for value in (0, 3):
+            self.assertEqual(parser.parse_args(["--pool-balance", str(value)]).pool_balance, value)
+        for bad in ("-1", "1.5", "x"):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--pool-balance", bad])
+
     def test_pool_spread_balances_prefix_matches_and_keeps_session_routing(self):
         self.router.pool_spread = True
         primary, replica = self.router.pools[self.svcs["A"]]
