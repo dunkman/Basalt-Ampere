@@ -144,6 +144,8 @@ public:
     void observe(int tokens, double ms);
     /// The tokens a ms (x1) of arm 0 and arm 1 for the classes measured; empty before any.
     std::string describe() const;
+protected:
+    int run_round() const { return run_; }   ///< the current round's place in its run, from 0
 private:
     static constexpr double kRate = 0.15, kClear = 0.05;
     void finish_retry();
@@ -167,9 +169,27 @@ public:
 /// Whether a two-card split's round overlaps two microbatches across the cards (arm 0) or runs serial windows of every slot
 /// (arm 1): what the overlap gains depends on the cards' speed under their power limits and on the rows a window holds. A
 /// round's tokens a ms move with every slot, so the classes are finer than SpecPolicy's: a count of slots up to 4 has its own.
+/// An overlapped round lands one of two microbatches in turn, which may hold unequal slots, so each counts with the round before it.
 class PipelinePolicy : public RoundArms {
 public:
-    bool overlap(int slots) { return first(slots < 2 ? slots : 4 * slots); }
+    bool overlap(int slots) {
+        overlap_ = first(slots < 2 ? slots : 4 * slots);
+        if (run_round() == 0) held_ = 0;
+        return overlap_;
+    }
+    void observe(int tokens, double ms) {
+        if (!overlap_) return RoundArms::observe(tokens, ms);
+        const int round = run_round();
+        if (round == 0) return;
+        if (held_ != 0 && held_ + 1 == round) RoundArms::observe(held_tokens_ + tokens, held_ms_ + ms);
+        held_ = round;
+        held_tokens_ = tokens;
+        held_ms_ = ms;
+    }
+private:
+    bool overlap_ = true;
+    int held_ = 0, held_tokens_ = 0;   ///< the run's last counted round, the pair of the next one; 0: none
+    double held_ms_ = 0.0;
 };
 
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a

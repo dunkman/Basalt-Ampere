@@ -187,10 +187,10 @@ one pass stay together. Video keeps its usual grouping on the main card.
 cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share`, one slot (or three or more
 cards) fills the main card first so a model that nearly fits one card keeps its decode speed there; two cards with
 `--max-running` above 1 balance layers by free VRAM across both cards and overlap two decode microbatches across the cards when
-drafted or past half a batch window, unless serial windows measure faster (as they can under a low power limit). `--gpu-share`
-divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every `--kv`
-([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions with fp16
-cells), or two 16 GB cards for the pack.
+drafted or past half a batch window, unless serial windows measure faster at 2 to 15 running slots without `--reproducible`
+(as they can under a low power limit). `--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise
+those of one card, at every `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one
+card (1,048,576 positions with fp16 cells), or two 16 GB cards for the pack.
 
 For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
 split each global layer's attention between both cards. Each card computes one of the two KV groups. The first

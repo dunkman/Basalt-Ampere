@@ -740,6 +740,17 @@ int run_batch_plan_test() {
         basalt::program::serve::PipelinePolicy changed;
         sim(changed, 0.20, 0.35, 8, 640);
         check(sim(changed, 0.45, 0.35, 8, 5120) > 5120 / 2, "PipelinePolicy: the overlap comes back once it is faster");
+        for (const int start : {0, 1}) {
+            basalt::program::serve::PipelinePolicy uneven;
+            int overlapped = 0, landed = start;
+            for (int i = 0; i < 640; ++i) {
+                const bool ov = uneven.overlap(3);
+                overlapped += ov;
+                if (ov) uneven.observe(landed++ % 2 ? 32 : 16, 50.0);
+                else uneven.observe(48, 48 / 0.436);
+            }
+            check(overlapped > 640 * 3 / 4, "PipelinePolicy: unequal microbatches count as a pair");
+        }
         basalt::program::serve::PipelinePolicy lone;
         check(sim(lone, 0.1, 0.9, 1, 64) == 64, "PipelinePolicy: a lone slot has no serial arm");
     }
