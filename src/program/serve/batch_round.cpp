@@ -226,8 +226,10 @@ bool Runtime::batch_round() {
     }
     // the command thread's work between two rounds (decode_gaps.hpp): the span from the last round's end to here;
     // counted here rather than in dispatch(), so the prompt reads' next_batch_window rounds are counted too
-    if (round_end_.time_since_epoch().count() != 0)
-        gap_between_ms += std::chrono::duration<double, std::milli>(Clock::now() - round_end_).count();
+    const Clock::time_point call0 = Clock::now();
+    const double gap_ms =
+        round_end_.time_since_epoch().count() != 0 ? std::chrono::duration<double, std::milli>(call0 - round_end_).count() : 0.0;
+    gap_between_ms += gap_ms;
     struct RoundOut {
         Runtime& rt;
         ~RoundOut() { rt.round_end_ = Clock::now(); }   // the round ends on the way out, at any return point
@@ -329,6 +331,23 @@ bool Runtime::batch_round() {
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         }
+    };
+    // Whether `slots` running slots overlap two microbatches (PipelinePolicy where the model asks for it, else always).
+    const auto pipe_measured = [&](const basalt::model::ModelSession& s, int slots) {
+        return s.split_pipeline_measured(slots) && !o.reproducible;
+    };
+    const auto overlap_round = [&](const basalt::model::ModelSession& s, int slots) {
+        if (!pipe_measured(s, slots)) return true;
+        if (++pp_rounds_ % 1024 == 0)
+            basalt::log::info("basalt batch", "split rounds: tokens a ms by slot class overlapped and serial:%s",
+                              ppolicy.describe().c_str());
+        return ppolicy.overlap(slots);
+    };
+    // A call's tokens and time for the policy. After other work (a prompt chunk) card 1 may have run on through the gap, so
+    // that call's time is not the round's.
+    const auto observe_overlap = [&](const basalt::model::ModelSession& s, int slots, int tokens) {
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - call0).count();
+        if (pipe_measured(s, slots) && gap_ms * 8 <= ms) ppolicy.observe(tokens, ms);
     };
     const auto make_job = [&](const std::vector<int>& slots_in, std::vector<SlotWin>& wins_in, const std::vector<size_t>& group,
                               int spec_cap, int per_slot_cap, int n_act, bool confident) {
@@ -465,7 +484,8 @@ bool Runtime::batch_round() {
             for (int r : rows) next_rows += r;
             const int combined_rows = split_pipe_->cur->rows + next_rows;
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
-            if (groups.size() == 1 && slot_session(avail[0]).split_pipeline_worthwhile(total_act, combined_rows)) {
+            if (groups.size() == 1 && slot_session(avail[0]).split_pipeline_worthwhile(total_act, combined_rows) &&
+                overlap_round(slot_session(avail[0]), total_act)) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
                 next_job->share = share;
                 // Run stage 0 of `avail` on card 0 concurrently with the in-flight stage 1 on card 1.
@@ -475,15 +495,19 @@ bool Runtime::batch_round() {
                 if (!r0.ok()) return failed(r0.message);
                 DraftPlan dp;
                 if (!accept_job(*prev, dp)) return false;
+                int landed = 0;
+                for (const SlotWin& w : prev->wins) landed += w.kept;
                 if (prev->ss[0]->split_pipeline_draft_on_stage1()) {
                     if (!draft_and_end_job(*prev, dp, /*card1_busy=*/false)) return false;
                     stats_lookups_begin();
                     split_pipe_->launch(std::move(next_job));
-                    return true;
+                } else {
+                    stats_lookups_begin();
+                    split_pipe_->launch(std::move(next_job));
+                    if (!draft_and_end_job(*prev, dp, /*card1_busy=*/true)) return false;
                 }
-                stats_lookups_begin();
-                split_pipe_->launch(std::move(next_job));
-                return draft_and_end_job(*prev, dp, /*card1_busy=*/true);
+                observe_overlap(*prev->ss[0], total_act, landed);
+                return true;
             }
         }
         // Fallback / drain: finish the in-flight microbatch cleanly and end the round. The landed slots have moved past the
@@ -589,6 +613,9 @@ bool Runtime::batch_round() {
         emit_err("%s", r.message.c_str());
         return false;
     }
+    const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
+    const bool overlap = !pipe_ready || overlap_round(slot_session(act[0]), n_act);
+    if (pipe_ready) slot_session(act[0]).set_split_pipeline_rounds(overlap);
     const Clock::time_point round0 = Clock::now();
     // `cap`: the drafts' rows (round_rows, past batch_cap when the round runs several full windows), or one row a slot when
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
@@ -608,13 +635,12 @@ bool Runtime::batch_round() {
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
-    const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
     plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     int total_rows = 0;
     for (int r : rows) total_rows += r;
-    if (pipe_ready && slot_session(act[0]).split_pipeline_worthwhile(n_act, total_rows)) {
+    if (pipe_ready && overlap && slot_session(act[0]).split_pipeline_worthwhile(n_act, total_rows)) {
         const std::vector<std::vector<size_t>> pgroups = split_pipeline_groups(rows, batch_cap);
         if (pgroups.size() == 2) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
@@ -814,6 +840,7 @@ bool Runtime::batch_round() {
     if (bandits && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (bandits) spolicy.observe(round_tokens, round_ms);
+    if (!overlap) observe_overlap(slot_session(act[0]), n_act, round_tokens);
     if (dcost_on && n_act > 1 && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
     return true;
 }

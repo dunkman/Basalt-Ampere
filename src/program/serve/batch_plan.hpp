@@ -164,6 +164,14 @@ public:
     bool draft(int slots) { return first(slots); }
 };
 
+/// Whether a two-card split's round overlaps two microbatches across the cards (arm 0) or runs serial windows of every slot
+/// (arm 1): what the overlap gains depends on the cards' speed under their power limits and on the rows a window holds. A
+/// round's tokens a ms move with every slot, so the classes are finer than SpecPolicy's: a count of slots up to 4 has its own.
+class PipelinePolicy : public RoundArms {
+public:
+    bool overlap(int slots) { return first(slots < 2 ? slots : 4 * slots); }
+};
+
 /// How many draft rows a batch round takes (for full_draft_windows or measured MoE models), from a calibrated cost of a
 /// window of R rows: t(R) = a + b R + c U(R), U(R) = E (1 - (1 - k / E)^R) the experts R rows of different sequences
 /// route to (E experts, k a row). Past a few slots U saturates, so a draft row costs little more than its dense share

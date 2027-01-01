@@ -353,6 +353,15 @@ public:
         (void) total_rows;
         return true;
     }
+    /// True: rounds of `slots` running slots overlap two microbatches or run serial windows, whichever measured faster (serve's
+    /// PipelinePolicy). False keeps the overlap wherever split_pipeline_worthwhile() allows it.
+    virtual bool split_pipeline_measured(int slots) const {
+        (void) slots;
+        return false;
+    }
+    /// Whether the next rounds overlap two microbatches (the default) or run serial windows: round_rows() and
+    /// full_draft_windows() follow it. Set only while no microbatch is in flight.
+    virtual void set_split_pipeline_rounds(bool) {}
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
     virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n);

@@ -649,6 +649,8 @@ public:
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
+    int64_t pp_rounds_ = 0;
+    PipelinePolicy ppolicy{};   ///< whether a two-card split's rounds overlap two microbatches, from their measured tokens a ms
     int64_t dc_rounds_ = 0;
     DraftCost dcost{};       ///< a round's draft rows priced from the windows' calibrated cost model
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};

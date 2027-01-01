@@ -104,6 +104,7 @@ struct Shared {
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
+    bool pipe_rounds = true;                                             // [split] the rounds overlap two microbatches
     std::vector<void*> bufs;
     enum class Role { Main, Side, Later };   // the main window, its side prefill or a split's later card
     ~Shared();
@@ -151,18 +152,22 @@ public:
     /// From one_row_slots() running slots a round takes one row a slot, no drafts.
     int round_rows(int slots) const override {
         if (slots >= one_row_slots()) return slots;
-        return batch_stage0_capable() ? 2 * batch_rows() : batch_rows();
+        return pipelined_rounds() ? 2 * batch_rows() : batch_rows();
     }
     /// A batch window of one row a slot from one_row_slots() slots drafts nothing after it.
     bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n; }
     /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows.
     bool full_draft_windows(int slots) const override {
-        const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
+        const int lim = pipelined_rounds() ? 2 * kFullWindowSlots : kFullWindowSlots;
         return slots >= 2 && slots <= lim;
     }
     bool split_pipeline_worthwhile(int n_slots, int total_rows) const override {
         return total_rows > n_slots || total_rows > batch_rows() / 2;
     }
+    /// Below kOneRowSlots: from there a serial round of one row a slot would leave the drafter without its context.
+    bool split_pipeline_measured(int slots) const override { return slots < kOneRowSlots; }
+    void set_split_pipeline_rounds(bool on) override { sh_->pipe_rounds = on; }
+    bool pipelined_rounds() const { return batch_stage0_capable() && sh_->pipe_rounds; }
     static constexpr int kFullWindowSlots = 3;
 
 protected:
