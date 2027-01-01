@@ -91,7 +91,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   log gives the reason whenever they do.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
   hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
-  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
+  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); below
+  `sm_89` each dense matrix is expanded exactly to BF16 and multiplied by cuBLAS against BF16 rows. The experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
   When even a 512-row chunk does not fit beside two layers' staging, the read runs as decode windows. With

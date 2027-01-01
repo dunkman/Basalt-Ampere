@@ -37,9 +37,6 @@ namespace mx = basalt::prefill::mxfp8;
 
 namespace {
 
-int64_t gdp_row_cap(int rows) { return std::min<int64_t>(rows, PromptPath::kGdpRows); }
-size_t gdp_norm_bytes(int rows, int64_t cols) { return (size_t) rows * cols * sizeof(float); }
-size_t gdp_codes_bytes(int rows, int64_t cols) { return (size_t) rows * (cols / 32) * 36; }
 // The prompt products run on one stream. A router's BF16 rows, the experts' latent planes and a
 // dense product's input planes are never live together. Keep disjoint sizes for the tier budget.
 size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
@@ -201,8 +198,6 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
         sum += mmq::q8_bytes(Q, LT) + mmq::q8_bytes(Q, F);
         sum += (uint64_t) (std::min<int64_t>(R, kInt8Rows) * std::max(g.n_ff, g.n_ff_exp)) * 4;   // mlp's H
         sum += 2 * (uint64_t) kDenseBytes;
-        const int gdp_rows = (int) gdp_row_cap((int) R);
-        sum += gdp_norm_bytes(gdp_rows, g.gdp.out_cols()) + gdp_codes_bytes(gdp_rows, g.gdp.out_cols());
     }
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
@@ -309,10 +304,6 @@ cudaError_t PromptPath::alloc_all(int n) {
             iq_rows_ = (int32_t*) a((size_t) iq_pairs_ * 4);
         }
         dense_x_ = (uint16_t*) a((size_t) kDenseBytes), dense_w_ = (uint16_t*) a((size_t) kDenseBytes);
-        gdp_norm_cap_ = (int) gdp_row_cap((int) R);
-        const int64_t gdp_cols = g.gdp.out_cols();
-        gdp_norm_ = (float*) a(gdp_norm_bytes(gdp_norm_cap_, gdp_cols));
-        gdp_codes_ = a(gdp_codes_bytes(gdp_norm_cap_, gdp_cols));
     }
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -360,7 +351,6 @@ void PromptPath::free_all() {
     h_ = nullptr;
     iq_rows_ = nullptr;
     dense_x_ = dense_w_ = nullptr;
-    gdp_norm_ = nullptr, gdp_codes_ = nullptr, gdp_norm_cap_ = 0;
     chunks_.clear();
     pass_eb_ = ExpertBufs{};
     pass_xq_ = nullptr, pass_out_ = nullptr, slices_bytes_ = 0;

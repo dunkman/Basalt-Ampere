@@ -47,7 +47,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
   tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. The fused
+  values); below `sm_89` the matrices are expanded exactly to BF16 and multiplied by cuBLAS against BF16 rows, FP32 out (the
+  scaled FP16 kernel remains in the tree, with its parity test, as the alternate dense implementation). The experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. The fused
   squared-ReLU MXFP8 epilogue uses `tanh.approx.f32` (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp of FP32
   `tanhf` followed by `quantize_tokens`). In a routed
   read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the

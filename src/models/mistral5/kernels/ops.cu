@@ -436,10 +436,10 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __res
 }
 
 #include "gdp_scan.cuh"
-// A warp per (row, head): kGdpV values, 2 a lane.
+// A warp per (row, head): kGdpV values, 2 a lane. x and y may alias: every lane reads its two values before writing them.
 template <bool MX>
-__global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
-                                     const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
+__global__ void gdp_gate_norm_kernel(const float* x, const float* __restrict__ gate, int64_t ld,
+                                     const float* __restrict__ w, float eps, int heads, float* y,
                                      void* __restrict__ codes) {
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
@@ -465,8 +465,11 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         const float v = t[i] * inv * wn[i];
         const size_t col = ((size_t) r * heads + h) * kGdpV + lane + 32 * i;
         if (y) y[col] = v;
-        if constexpr (MX) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
-        else q8_1_put(v, static_cast<Q81*>(codes), col);
+        if constexpr (MX) {
+            if (codes) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
+        } else if (codes) {
+            q8_1_put(v, static_cast<Q81*>(codes), col);
+        }
     }
 }
 

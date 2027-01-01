@@ -87,7 +87,6 @@ public:
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
     static constexpr bool kPreSm89 = BASALT_CUDA_CC < 89;
     static constexpr int64_t kInt8Rows = 8192;
-    static constexpr int64_t kGdpRows = 4096;
     static constexpr int64_t kDenseBytes = 128ll << 20;
 
     explicit PromptPath(Mistral5Model& m);
@@ -174,10 +173,6 @@ public:
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return out_act_; }
     void* hidden_planes() { return eb_.xq_h; }   ///< an MLP's or the experts' hidden rows; free before the up product
-    /// Bounded scratch for the below-sm_89 GDP gate and its output product, in row slices.
-    float* gdp_norm_rows() { return gdp_norm_; }
-    void* gdp_norm_codes() { return gdp_codes_; }
-    int gdp_norm_row_cap() const { return gdp_norm_cap_; }
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
@@ -320,14 +315,12 @@ private:
     int32_t* iq_host_ = nullptr;    // page-locked [iq_host_ints()]
     std::unique_ptr<prefill::mmq::Context> mmq_;
     void *xq_int8_ = nullptr, *xq_h_ = nullptr;
-    // dense MXFP8 below sm_89 (dense_f16): the MLP's H, one slice of the rows and one of the expanded weights
+    // dense MXFP8 below sm_89 (dense_bf16; dense_f16 is the alternate FP16 kernel): the MLP's H, one slice of the rows
+    // and one of the expanded weights
     float* h_ = nullptr;
     void dense_f16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    void dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     uint16_t *dense_x_ = nullptr, *dense_w_ = nullptr;
-    // The GDP gate needs FP32 rows and q8_1 codes below sm_89.
-    float* gdp_norm_ = nullptr;
-    void* gdp_codes_ = nullptr;
-    int gdp_norm_cap_ = 0;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
