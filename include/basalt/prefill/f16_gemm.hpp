@@ -13,7 +13,7 @@
 namespace basalt::prefill::f16 {
 enum class Out { FP32, BF16 };
 /// Whether the current device should prefer this kernel over cuBLAS for wide FP16 prompt products.
-/// True on sm_89 and on sm_86 cards with L2 <= 3 MiB; false on larger sm_86 cards (where cuBLAS is faster) and other targets.
+/// True on sm_89 and on sm_86 cards with L2 <= 3 MiB; false on sm_86 cards with more and on other targets.
 bool preferred();
 /// Whether the kernel takes these operands: an even N, K a multiple of 64, X and W on 16 bytes, Y rows of even stride on two
 /// values.  False in a build for any target other than sm_86 or sm_89.

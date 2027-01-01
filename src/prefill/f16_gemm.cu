@@ -254,8 +254,7 @@ void launch(const Args& p, cudaStream_t s) {
 
 bool preferred() {
 #if BASALT_CUDA_CC == 86
-    // On larger sm_86 cards cuBLAS beats this kernel across prompt shapes; on small-L2 (<= 3 MiB) sm_86 cards this
-    // kernel beats cuBLAS cleanly on wide FP16 prompt products.
+    // sm_86 takes this kernel by the card's L2 size: up to 3 MiB, and cuBLAS above it
     const int l2 = device_l2_bytes();
     return l2 > 0 && l2 <= (3 << 20);
 #else
