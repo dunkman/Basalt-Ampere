@@ -432,6 +432,22 @@ int main() {
     // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
     // wraps
     {
+        // one chunk in the only slot of one card leaves the solo floor; every other read the reserve and its headroom
+        CHECK(own_floor(544, false, true, 1, 16669, 16896) == (128ull << 20));
+        CHECK(own_floor(64, false, true, 1, 16669, 16896) == (64ull << 20));      // a reserve under the solo floor
+        CHECK(own_floor(544, true, true, 1, 16669, 16896) == (544ull << 20));     // an explicit reserve is kept whole
+        CHECK(own_floor(544, false, true, 1, 33316, 17152) == ((544ull << 20) + (1ull << 30)));   // several chunks
+        CHECK(own_floor(544, false, true, 2, 4190, 4352) == ((544ull << 20) + (1ull << 30)));     // other slots
+        CHECK(own_floor(544, false, false, 1, 16669, 16896) == ((544ull << 20) + (128ull << 20)));   // a second card
+        CHECK(own_floor(-1, false, true, 2, 4190, 4352) == (1ull << 30));
+        // buffers of its own at the full ring where they fit, else at the shallow one, else a loan
+        const uint64_t mib = 1ull << 20;
+        CHECK(own_fit(8000 * mib, 128 * mib, 4485 * mib, 3994 * mib) == OwnFit::Full);
+        CHECK(own_fit(4495 * mib, 128 * mib, 4485 * mib, 3994 * mib) == OwnFit::Shallow);
+        CHECK(own_fit(4495 * mib, 128 * mib, 4485 * mib, 0) == OwnFit::None);       // the shallow ring is not its to take
+        CHECK(own_fit(4000 * mib, 128 * mib, 4485 * mib, 3994 * mib) == OwnFit::None);
+        CHECK(own_fit(4122 * mib, 128 * mib, 4485 * mib, 3994 * mib) == OwnFit::Shallow);   // exactly fits
+        CHECK(own_fit(4121 * mib, 128 * mib, 4485 * mib, 3994 * mib) == OwnFit::None);
         CHECK(own_headroom(0, 4190, 4352) == (128ull << 20));
         CHECK(own_headroom(1, 4190, 4352) == (128ull << 20));
         CHECK(own_headroom(1, 11264, 11264) == (128ull << 20));

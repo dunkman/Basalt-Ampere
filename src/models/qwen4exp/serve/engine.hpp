@@ -441,6 +441,7 @@ private:
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
+    bool warm_loan{};        // the start's first warm read lends, as a read of several chunks will: see warm_prompt_path
     // a solo request's fits before its prompt read leave their handoffs to the peer to that read: (peer slot, its
     // expert, the expert it takes), done by the split's loan of the slot or else before the first window
     bool peer_defer{};
