@@ -15,8 +15,11 @@ moved to another file. Each one is read and answered before the sync merges (AGE
 
 An empty list is not proof that every fork line survived. Only files both sides changed are compared (a file upstream
 renamed or deleted counts: it is listed under its old path with every line lost), documents are left out, and so are
-comments and lines under MIN_CHARS characters, which match by chance. Reads the repository only; exits 0 with its
-list, 1 when a revision does not resolve or git fails.
+comments and lines under MIN_CHARS characters, which match by chance. Two losses it cannot list at all: code the fork
+needs that was already in the merge base and that upstream removed (the fork added no line, so none is missing), and a
+change upstream made and then lost in a merge of its own. A count is not a verdict either: where upstream split a
+file, the lines that moved to the new file count as lost. Reads the repository only; exits 0 with its list, 1 when a
+revision does not resolve or git fails.
 """
 import argparse
 import subprocess
