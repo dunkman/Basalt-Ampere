@@ -21,10 +21,6 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     loan_pool &= ~uint64_t(255);
     gdp_tc_scr_ = nullptr, gdp_tc_bytes_ = 0, untouched = loan_pool;
     const Geometry& g = m_.geo();
-    const int chunks = gdp_tc_choose_chunks(rows_, g.gdp.n, g.gdp.heads, boundary_ >= 0);
-    const uint64_t b = chunks ? gdp_scan_tc_prompt_strip_bytes(g.gdp, chunks) : 0;
-    if (!b) return true;
-    const uint64_t own = core::cuda_malloc_bytes(b);
     core::ExpertTier* tier = m_.tier();
     const uint64_t floor_m = (tier ? tier->free_floor() : 0) + margin;
     uint64_t spare = 0;
@@ -40,8 +36,17 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     } else {
         spare = free_now > floor_m ? (uint64_t) free_now - floor_m : 0;
     }
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const GdpTcPlan tp = plan_gdp_tc(protect, b, own, loan_pool, spare);
+    // The strip scratch takes the widest chunk count that fits the spare VRAM or the loan's unused end: the full
+    // count is not offered when the prompt's own buffers have taken the room it needs.
+    const int want = gdp_tc_choose_chunks(rows_, g.gdp.n, g.gdp.heads, boundary_ >= 0);
+    uint64_t spare_try = spare;
+    for (; want > 0;) {
+        const int chunks = gdp_tc_fit_chunks(want, g.gdp.heads, spare_try, loan_pool);
+        if (chunks <= 0) return true;
+        const uint64_t b = gdp_scan_tc_prompt_strip_bytes(g.gdp, chunks);
+        if (!b) return true;
+        const uint64_t own = core::cuda_malloc_bytes(b);
+        const GdpTcPlan tp = plan_gdp_tc(protect, b, own, loan_pool, spare_try);
         if (tp.mode == GdpTcMode::None) return true;
         if (tp.mode == GdpTcMode::Owned) {
             bool p_ok = true;
@@ -61,8 +66,8 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
                 }
                 if (last == cudaErrorMemoryAllocation) (void) cudaGetLastError();
             }
-            if (spare == 0) break;
-            spare = 0;   // OOM on spare VRAM: retry tail of the remaining loan prefix
+            if (spare_try == 0) return true;
+            spare_try = 0;   // OOM on spare VRAM: the loan, at the widest count it holds
             continue;
         }
         uint8_t* p = bufs_.base ? bufs_.base + tp.loan_offset : nullptr;
