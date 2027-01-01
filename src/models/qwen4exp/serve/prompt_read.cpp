@@ -441,7 +441,9 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t token
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = own_floor(o.vram_reserve_mib, o.vram_reserve_given, !multi_gpu, o.batch, tokens, chunk);
+    // one card: no layer split and no peer card (the solo floor is for a card that works alone)
+    const bool one_card = !multi_gpu && !peer.valid() && xpeers.empty();
+    const uint64_t floor = own_floor(o.vram_reserve_mib, o.vram_reserve_given, one_card, o.batch, tokens, chunk);
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -538,7 +540,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // With every expert in the cache a read streams none, so the shallow ring costs it nothing: one chunk in
             // the only slot takes it where its buffers do not fit at the full depth, before it lends a slot.
             uint64_t need_shallow = 0;
-            if (!beside_ && !rt_.multi_gpu && rt_.o.batch <= 1 && tokens <= want && ring_now > rt_.kRingDecoding &&
+            const bool one_card = !rt_.multi_gpu && !rt_.peer.valid() && rt_.xpeers.empty();
+            if (!beside_ && one_card && rt_.o.batch <= 1 && tokens <= want && ring_now > rt_.kRingDecoding &&
                 p.cache->slots() >= (int64_t) rt_.g.n_layers * rt_.g.n_expert) {
                 basalt::prefill::Prefill::set_ring_depth(rt_.kRingDecoding);
                 need_shallow = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
@@ -547,8 +550,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
             // what the slots' cells and any other allocation need while the read runs
-            const uint64_t floor_b = own_floor(rt_.o.vram_reserve_mib, rt_.o.vram_reserve_given, !rt_.multi_gpu,
-                                               rt_.o.batch, tokens, want);
+            const uint64_t floor_b = own_floor(rt_.o.vram_reserve_mib, rt_.o.vram_reserve_given, one_card, rt_.o.batch,
+                                               tokens, want);
             // a held region that holds the shallow layout alone serves at that depth
             bool shallow = need_shallow > 0 && p.own != nullptr && p.own_bytes < need && p.own_bytes >= need_shallow;
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
