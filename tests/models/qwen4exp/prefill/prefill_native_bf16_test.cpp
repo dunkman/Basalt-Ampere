@@ -33,7 +33,7 @@ int main() {
     using namespace basalt::kernels;
     constexpr int K = 2048, N = 2048, T = 17;
     // Small binary fractions: any 64 products in steps of 1/128 sum to 16 at most, exact in the FP16 partial sums of the
-    // product on sm_89 (prefill/f16_gemm.hpp) and in FP32.
+    // product on sm_89 and small-L2 sm_86 cards (prefill/f16_gemm.hpp) and in FP32.
     std::mt19937 rng(31);
     std::vector<uint16_t> x(T * K);
     for (auto& v : x) v = f16_from_f32(((int) (rng() % 3) - 1) * 0.25f);

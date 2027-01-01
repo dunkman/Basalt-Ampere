@@ -88,7 +88,7 @@ if(_qwen4exp_cuobjdump)
     core kernels kernels_tile window_gemm fp8_tma mmq
     prefill_i8 prefill_q8 prefill_fp4 prefill_mxfp8 vision_cuda
     model_qwen4exp_kernels model_qwen4exp_peer model_qwen4exp_hc_fp8_mix model_qwen4exp_prefill model_qwen4exp_moe_fused)
-  if(BASALT_CUDA_CC EQUAL 89)   # (it has kernels for sm_89 only)
+  if(BASALT_CUDA_CC EQUAL 86 OR BASALT_CUDA_CC EQUAL 89)   # (it has kernels for sm_86 and sm_89)
     list(APPEND _qwen4exp_kernel_archives prefill_f16)
   endif()
   set(_qwen4exp_stack_inputs)
