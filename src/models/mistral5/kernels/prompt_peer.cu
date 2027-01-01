@@ -1,6 +1,6 @@
 // src/models/mistral5/kernels/prompt_peer.cu - a prompt pass's routed pairs split between the main card and a second card
-// that computes some of them: the split of the choices, the second card's weighted partial row a token, and its place among
-// the main card's rows before latent_combine.
+// that computes some of them: the split of the choices, each card's weighted partial row a token, and the two joined as
+// latent_combine does all of a row's slots.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -18,6 +18,18 @@ constexpr int kMaxSlots = 16;
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+}
+
+// The sum of v over the block's threads, on each of them.
+__device__ float block_sum(float v) {
+    __shared__ float part[kThreads / 32];
+    for (int s = 16; s; s >>= 1) v += __shfl_xor_sync(~0u, v, s);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x / 32] = v;
+    __syncthreads();
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < kThreads / 32; ++i) sum += part[i];
+    return sum;
 }
 
 __device__ void split_stage(int i, const int32_t* __restrict__ ids, int n, const uint8_t* __restrict__ map,
@@ -45,29 +57,18 @@ __device__ void partial_stage(int r, const float* __restrict__ e, const int32_t*
     }
 }
 
-// The row's slots the second card computed: the one with the largest weight takes part / weight and the others 0, so
-// latent_combine's weighted sum over the slots adds the second card's part to the main card's pairs.
-__device__ void place_stage(int r, float* __restrict__ e, const int32_t* __restrict__ ids, const uint8_t* __restrict__ map,
-                            const float* __restrict__ rw, const float* __restrict__ part, int k, int width) {
-    int s0 = -1;
-    float best = 0.f;
-    unsigned mask = 0;
-    for (int j = 0; j < k; ++j) {
-        const int32_t id = ids[(size_t) r * k + j];
-        if (id >= 0 && map[id]) {
-            mask |= 1u << j;
-            const float a = fabsf(rw[(size_t) r * k + j]);
-            if (s0 < 0 || a > best) s0 = j, best = a;
-        }
+// own[r] = rms(own[r] + part[r]) * norm
+__device__ void join_stage(int r, float* __restrict__ own, const float* __restrict__ part, int width, const float* __restrict__ norm,
+                           float eps) {
+    float* o = own + (size_t) r * width;
+    const float* p = part + (size_t) r * width;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        o[i] += p[i];
+        ss += o[i] * o[i];
     }
-    if (!mask) return;
-    const float inv = best > 0.f ? 1.0f / rw[(size_t) r * k + s0] : 0.f;
-    for (int j = 0; j < k; ++j) {
-        if (!(mask >> j & 1u)) continue;
-        float* row = e + ((size_t) r * k + j) * width;
-        const float* p = part + (size_t) r * width;
-        for (int i = threadIdx.x; i < width; i += blockDim.x) row[i] = j == s0 ? p[i] * inv : 0.f;
-    }
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    for (int i = threadIdx.x; i < width; i += blockDim.x) o[i] *= inv * norm[i];
 }
 
 __global__ void split_kernel(const int32_t* ids, int n, const uint8_t* map, int32_t* mine, int32_t* theirs) {
@@ -78,9 +79,8 @@ __global__ void partial_kernel(const float* e, const int32_t* ids, const float* 
     partial_stage(blockIdx.x, e, ids, rw, k, width, part);
 }
 
-__global__ void place_kernel(float* e, const int32_t* ids, const uint8_t* map, const float* rw, const float* part, int k,
-                             int width) {
-    place_stage(blockIdx.x, e, ids, map, rw, part, k, width);
+__global__ void join_kernel(float* own, const float* part, int width, const float* norm, float eps) {
+    join_stage(blockIdx.x, own, part, width, norm, eps);
 }
 
 }  // namespace
@@ -98,12 +98,10 @@ void prompt_partial(const float* e, const int32_t* ids, const float* rw, int row
     check("prompt_partial");
 }
 
-void prompt_place(float* e, const int32_t* ids, const uint8_t* map, const float* rw, const float* part, int rows, int k,
-                  int width, void* stream) {
+void prompt_join(float* own, const float* part, int rows, int width, const float* norm, float eps, void* stream) {
     if (rows <= 0) return;
-    if (k > 32) throw std::runtime_error("mistral5 prompt_place: more than 32 slots a row");
-    place_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(e, ids, map, rw, part, k, width);
-    check("prompt_place");
+    join_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(own, part, width, norm, eps);
+    check("prompt_join");
 }
 
 }  // namespace basalt::models::mistral5

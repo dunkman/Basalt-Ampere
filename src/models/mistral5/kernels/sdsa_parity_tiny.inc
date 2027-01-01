@@ -15,7 +15,7 @@ void test_attend_tiny_weights(cudaStream_t st) {
     std::iota(ids.begin(), ids.end(), 0);
     int32_t* d_ids = dev(ids);
     float *d_k = dev(keys), *d_v = dev(values), *d_q = dev(query), *d_out = zeros<float>((size_t) kMaxHeads * kDim);
-    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8}) {
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8, KvFmt::Nvfp4, KvFmt::K8v4}) {
         SdsaCache cache{};
         cache.fmt = fmt;
         cache.kv = zeros<uint8_t>((size_t) kKeys * kv_row_bytes(fmt));

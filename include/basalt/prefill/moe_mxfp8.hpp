@@ -45,9 +45,6 @@ void swiglu_clamped_quantize(const float* gate, const float* up, int64_t rows, i
 /// into the same rows of planes holding `act_rows` rows: the rows a product wrote, where the host does not know them.
 void quantize_range(const float* x, int64_t cols, int64_t ld, void* act, int64_t act_rows, const int32_t* first,
                     const int32_t* end, int64_t max_rows, void* stream);
-/// Dequantizes a block_mxfp8 weight matrix [rows][cols] (cols a multiple of 128) to BF16 rows for the pre-Ada cuBLAS
-/// fallback (each value = its E4M3 code times its UE8M0 block scale, exact in BF16).
-void dequant_weights_bf16(const uint8_t* w, int64_t rows, int64_t cols, uint16_t* out, void* stream);
 /// Expert blob addresses a write_table launch carries in its arguments.
 constexpr int kTableMax = 128;
 struct BlobTable {
@@ -89,7 +86,8 @@ struct Product {
     bool colmajor_w4 = false;
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
-    /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
+    /// w_rows)) in place of dst. Uses hardware tanh.approx.f32 (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp
+    /// of FP32 tanhf followed by quantize_tokens).
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     const int32_t* relu2_base = nullptr;   ///< without dst_ids: *relu2_base is the row relu2_act's first row holds (null: 0)

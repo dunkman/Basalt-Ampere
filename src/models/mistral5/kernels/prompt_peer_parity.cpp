@@ -1,7 +1,8 @@
 // src/models/mistral5/kernels/prompt_peer_parity.cpp - GPU parity of the prompt pass's second-card kernels
-// (prompt_split, prompt_partial, prompt_place in basalt/models/mistral5/kernels.hpp) at the model's routing geometry
+// (prompt_split, prompt_partial, prompt_join in basalt/models/mistral5/kernels.hpp) at the model's routing geometry
 // (512 experts, 10 slots, 768 latent values): against FP64 host references, a row's bits the same alone as in a chunk,
-// and the latent sum after prompt_place against the sum of every pair; one microbench line each at a 16,384-row chunk.
+// and the two cards' joined rows against the normed sum of every pair, in FP64 and by latent_combine; one microbench line
+// each at a 16,384-row chunk.
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -26,6 +27,9 @@ void expect(bool ok, const char* what) {
         ++g_fail;
     }
 }
+
+// The larger of two errors; one that is not finite stays, so a NaN fails the bound.
+double worst(double max, double err) { return std::isfinite(err) ? std::max(max, err) : INFINITY; }
 
 template <class T>
 T* dev(const std::vector<T>& h) {
@@ -98,10 +102,10 @@ void test(int rows) {
                     ref += t, mag += std::fabs(t);
                 }
             const double d = std::fabs(part[(size_t) r * W + i] - ref);
-            max_abs = std::max(max_abs, d);
-            if (mag > 0) max_rel = std::max(max_rel, d / mag);
+            max_abs = worst(max_abs, d);
+            if (mag > 0) max_rel = worst(max_rel, d / mag);
         }
-    expect(max_rel < 2.0 * K * 6e-8, "prompt_partial vs FP64 (error over the terms' magnitudes)");
+    expect(std::isfinite(max_abs) && max_rel < 2.0 * K * 6e-8, "prompt_partial vs FP64 (error over the terms' magnitudes)");
     bool alone_ok = true;
     for (int r : {0, rows / 2, rows - 1}) {
         float* one = nullptr;
@@ -112,29 +116,54 @@ void test(int rows) {
         cudaFree(one);
     }
     expect(alone_ok, "prompt_partial row alone bitwise");
-    // place: the weighted slot sum after it, against the FP64 sum over every pair
-    prompt_place(d_e, d_ids, d_map, d_rw, d_part, rows, K, W, nullptr);
-    const std::vector<float> placed = host(d_e, (size_t) rows * K * W);
-    double s_abs = 0, s_rel = 0;
-    bool untouched = true;
-    for (int r = 0; r < rows; ++r)
+    // join: both cards' partial rows, normed, against the FP64 norm of the sum over every pair, and a row alone the same bits
+    constexpr float kEps = 1e-6f;
+    std::vector<float> norm(W);
+    for (int i = 0; i < W; ++i) norm[i] = 0.5f + (float) (i % 7) * 0.25f;
+    float *d_own = dev(std::vector<float>((size_t) rows * W)), *d_norm = dev(norm);
+    prompt_partial(d_e, d_mine, d_rw, rows, K, W, d_own, nullptr);
+    const std::vector<float> own = host(d_own, (size_t) rows * W);
+    prompt_join(d_own, d_part, rows, W, d_norm, kEps, nullptr);
+    const std::vector<float> joined = host(d_own, (size_t) rows * W);
+    float* d_whole = dev(std::vector<float>((size_t) rows * W));
+    latent_combine(d_e, d_rw, rows, K, W, d_norm, kEps, d_whole, nullptr);
+    const std::vector<float> whole = host(d_whole, (size_t) rows * W);
+    cudaFree(d_whole);
+    double j_abs = 0, j_rel = 0, w_abs = 0, w_rel = 0;   // against FP64, and against latent_combine
+    std::vector<double> sum(W), mag(W);
+    for (int r = 0; r < rows; ++r) {
+        double ss = 0;
         for (int i = 0; i < W; ++i) {
-            double ref = 0, got = 0, mag = 0;
+            sum[i] = mag[i] = 0;
             for (int j = 0; j < K; ++j) {
-                const size_t q = (size_t) r * K + j;
-                ref += (double) c.rw[q] * c.e[q * W + i];
-                mag += std::fabs((double) c.rw[q] * c.e[q * W + i]);
-                got += (double) c.rw[q] * placed[q * W + i];
-                if (!c.map[c.ids[q]]) untouched &= placed[q * W + i] == c.e[q * W + i];
+                const double t = (double) c.rw[(size_t) r * K + j] * c.e[((size_t) r * K + j) * W + i];
+                sum[i] += t, mag[i] += std::fabs(t);
             }
-            const double d = std::fabs(got - ref);
-            s_abs = std::max(s_abs, d);
-            s_rel = std::max(s_rel, d / mag);
+            ss += sum[i] * sum[i];
         }
-    expect(untouched, "prompt_place leaves the main card's pairs");
-    expect(s_rel < 4.0 * K * 6e-8, "prompt_place latent sum vs FP64 (error over the terms' magnitudes)");
-    std::printf("rows %5d: partial vs FP64 max abs %.3g, over the terms' magnitudes %.3g; slot sum after place vs FP64 max abs %.3g, %.3g\n", rows,
-                max_abs, max_rel, s_abs, s_rel);
+        const double inv = 1.0 / std::sqrt(ss / W + kEps);
+        for (int i = 0; i < W; ++i) {
+            const double got = joined[(size_t) r * W + i], d = std::fabs(got - sum[i] * inv * norm[i]);
+            const double dw = std::fabs(got - whole[(size_t) r * W + i]), terms = mag[i] * inv * norm[i];
+            j_abs = worst(j_abs, d), j_rel = worst(j_rel, d / terms);
+            w_abs = worst(w_abs, dw), w_rel = worst(w_rel, dw / terms);
+        }
+    }
+    constexpr double kUlps = 4.0 * K * 6e-8;
+    expect(j_abs < kUlps * 2.0 * std::sqrt((double) K) && j_rel < kUlps, "prompt_join vs FP64");
+    expect(w_abs < kUlps * 2.0 * std::sqrt((double) K) && w_rel < kUlps, "prompt_join vs latent_combine");
+    alone_ok = true;
+    for (int r : {0, rows / 2, rows - 1}) {
+        float *a = dev(std::vector<float>(own.begin() + (size_t) r * W, own.begin() + (size_t) (r + 1) * W));
+        prompt_join(a, d_part + (size_t) r * W, 1, W, d_norm, kEps, nullptr);
+        const std::vector<float> h = host(a, W);
+        for (int i = 0; i < W; ++i) alone_ok &= h[i] == joined[(size_t) r * W + i];
+        cudaFree(a);
+    }
+    expect(alone_ok, "prompt_join row alone bitwise");
+    std::printf("rows %5d: max abs, and over the terms' magnitudes: partial vs FP64 %.3g, %.3g; joined vs FP64 %.3g, %.3g; "
+                "joined vs latent_combine %.3g, %.3g\n", rows, max_abs, max_rel, j_abs, j_rel, w_abs, w_rel);
+    cudaFree(d_own), cudaFree(d_norm);
     for (void* p : {(void*) d_ids, (void*) d_mine, (void*) d_theirs, (void*) d_map, (void*) d_rw, (void*) d_e, (void*) d_part})
         cudaFree(p);
 }
@@ -163,8 +192,9 @@ void bench() {
     time("prompt_split", (double) P * 9 + NE, [&] { prompt_split(d_ids, (int) P, d_map, d_mine, d_theirs, nullptr); });
     time("prompt_partial", pairs * W * 4 + (double) rows * W * 4 + P * 8,
          [&] { prompt_partial(d_e, d_theirs, d_rw, rows, K, W, d_part, nullptr); });
-    time("prompt_place", pairs * W * 4 + (double) rows * W * 4 + P * 8,
-         [&] { prompt_place(d_e, d_ids, d_map, d_rw, d_part, rows, K, W, nullptr); });
+    float *d_own = dev(std::vector<float>((size_t) rows * W)), *d_norm = dev(std::vector<float>(W, 1.f));
+    time("prompt_join", 3.0 * rows * W * 4, [&] { prompt_join(d_own, d_part, rows, W, d_norm, 1e-6f, nullptr); });
+    cudaFree(d_own), cudaFree(d_norm);
     for (void* p : {(void*) d_ids, (void*) d_mine, (void*) d_theirs, (void*) d_map, (void*) d_rw, (void*) d_e, (void*) d_part})
         cudaFree(p);
 }

@@ -29,7 +29,7 @@ def stream_logs(handler, logs):
         while not handler.server.log_stop.is_set():
             data = logs.snapshot(after, limit, instance)
             if initial or data["lines"] or data["reset"]:
-                handler.wfile.write(b"event: logs\ndata: " + json.dumps(data, ensure_ascii=False).encode() + b"\n\n")
+                handler.wfile.write(b"event: logs\ndata: " + json.dumps(data, ensure_ascii=False).encode("utf-8", errors="backslashreplace") + b"\n\n")
                 handler.wfile.flush()
                 after, instance = data["next"], data["instance_id"]
                 initial, heartbeat = False, time.monotonic()

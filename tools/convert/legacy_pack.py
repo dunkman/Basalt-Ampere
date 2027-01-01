@@ -1,19 +1,14 @@
-"""Adapt a newer-upstream qwen4exp pack (hc_fp8 / dense_i8 / head_i8 / tensors-dflash2) to this fork's format.
+"""Backfill HC8 and Q8_0 projections in a single-file Qwen4 pack.
 
     python3 tools/convert/convert.py --legacy-pack --into PACK.basalt --undo-dir DIR
 
-Newer upstream packs (`jesdga95/basalt`) store the hyper-connection down/up matrices only as E4M3FN rows in
-`hc_fp8`, the native projections only as per-row int8 in `dense_i8`/`head_i8`, and the DFlash2 drafter as
-HF-named tensors in a `dflash2` section. The engine reads these forms too; this module adds the older ones, an
-`hc8` section, the projections as GGUF tensors in `meta.tensors`, and `dflash2/data` with fork tensor names, all
-three from the pack's own bytes (no source checkpoint needed):
+The two copies come from the pack's own bytes. The DFlash 2 loader reads the original
+HF tensor names and target layers directly from meta.dflash2 and its section.
 
   * `hc8`      - down/up dequantized from `hc_fp8` (E4M3FN x bf16 row scale) and requantized with the engine's
                  own quantizer (`hc8.quantize`); inject/block_inject taken from the bf16 dense pools the same way.
   * `gguf_extra` - `dense_i8` + `head_i8` transposed to GGUF Q8_0 blocks, registered in `meta.tensors` with a
                  `section` pointer; the engine reads them as ordinary Q8_0 tensors where a pack has no `dense_i8`.
-  * `dflash2/data` - the `dflash2` tensors renamed/split/widened by the same rules as `dflash2_qwen4.py`, with
-                 fork-schema meta, so `--drafter dflash2` binds.
 
 The indexes stay as they are: the engine reads the hyper-connection matrices from `hc_fp8` or `hc8`, and a
 dense.index row for them would have to name bytes that `dense` does not hold.
@@ -28,7 +23,6 @@ import hashlib
 import json
 import os
 import pathlib
-import re
 import sys
 import tempfile
 
@@ -40,9 +34,9 @@ import hc8 as H
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from model_file import (  # noqa: E402
-    ENTRY, HEADER, HEADER_BYTES, TENSOR_ALIGN, ModelFile, append_section, undo_append, undo_state)
+    ENTRY, HEADER, HEADER_BYTES, ModelFile, append_section, undo_append, undo_state)
 
-TYPE_F32, TYPE_Q8_0, TYPE_BF16 = 0, 8, 30
+TYPE_Q8_0 = 8
 
 
 def _e4m3_table() -> np.ndarray:
@@ -88,7 +82,7 @@ def _index_rows(text: str) -> dict[str, list[str]]:
     return rows
 
 
-# The sections in the order they are added, each with its folder under the undo directory.
+# Undo directories can also contain a third step with a rewritten DFlash 2 section.
 STEPS = (("hc8", "hc8"), ("gguf_extra", "gguf_extra"), ("dflash2/data", "dflash2"))
 INDEXES = ("dense.index", "mtp/dense.index")
 
@@ -317,7 +311,7 @@ def _hc8_section(m: ModelFile, meta: dict, die) -> bytes:
     return H.table(copies)
 
 
-def _gguf_extra_section(m: ModelFile, meta: dict, die):
+def _gguf_extra_section(m: ModelFile, meta: dict, scale_dtype: str):
     """(section bytes, meta.tensors additions) for dense_i8 + head_i8 as GGUF Q8_0."""
     if "dense_i8" not in m.names() and "head_i8" not in m.names():
         return None, {}
@@ -338,7 +332,7 @@ def _gguf_extra_section(m: ModelFile, meta: dict, die):
         for name, t in di8.items():
             inp, out = int(t["in"]), int(t["out"])
             codes = np.frombuffer(sec, np.int8, count=inp * out, offset=int(t["offset"])).reshape(out, inp)
-            sc = np.frombuffer(sec, "<f4", count=out, offset=int(t["scales_offset"]))
+            sc = np.frombuffer(sec, scale_dtype, count=out, offset=int(t["scales_offset"]))
             add(name, codes, sc)
     hi = meta.get("head_i8")
     if hi:
@@ -350,112 +344,8 @@ def _gguf_extra_section(m: ModelFile, meta: dict, die):
     return bytes(blob), additions
 
 
-_DF_LAYER = {
-    "self_attn.q_proj.weight": ("attn_q.weight", "Q8_0"),
-    "self_attn.k_proj.weight": ("attn_k.weight", "Q8_0"),
-    "self_attn.v_proj.weight": ("attn_v.weight", "Q8_0"),
-    "self_attn.o_proj.weight": ("attn_output.weight", "Q8_0"),
-    "mlp.gate_proj.weight": ("ffn_gate.weight", "Q8_0"),
-    "mlp.up_proj.weight": ("ffn_up.weight", "Q8_0"),
-    "mlp.down_proj.weight": ("ffn_down.weight", "Q8_0"),
-    "attention_conv.kernel_projection.weight": ("attn_conv.weight", "Q8_0"),
-    "mlp_conv.kernel_projection.weight": ("ffn_conv.weight", "Q8_0"),
-    "input_layernorm.weight": ("attn_norm.weight", "F32"),
-    "post_attention_layernorm.weight": ("ffn_norm.weight", "F32"),
-    "self_attn.q_norm.weight": ("attn_q_norm.weight", "F32"),
-    "self_attn.k_norm.weight": ("attn_k_norm.weight", "F32"),
-    "attention_conv.base_kernel": ("attn_conv.base", "F32"),
-    "mlp_conv.base_kernel": ("ffn_conv.base", "F32"),
-}
-_DF_GLOBAL = {
-    "hidden_norm.weight": ("hidden_norm.weight", "F32"),
-    "norm.weight": ("norm.weight", "F32"),
-    "candidate_selector.hidden_projection.weight": ("selector.hidden.weight", "BF16"),
-    "candidate_selector.predecessor_codebook": ("selector.pred", "BF16"),
-    "candidate_selector.successor_codebook": ("selector.succ", "BF16"),
-}
-
-
-def _dflash2_section(m: ModelFile, meta: dict, hidden: int, die):
-    """(section bytes, fork-schema meta.dflash2) from the pack's HF-named `dflash2` tensors, or (None, None)."""
-    df = meta.get("dflash2")
-    if not df or "dflash2/data" in m.names():
-        return None, None
-    tensors = df.get("tensors") or {}
-    if "fc.weight" not in tensors or "target_layers" not in df:
-        return None, None
-    sec = m.read("dflash2")
-    targets = [int(x) for x in df["target_layers"]]
-    n_layers = int(df.get("layers", 5))
-
-    def f32_of(name):
-        t = tensors[name]
-        raw = sec[int(t["offset"]):int(t["offset"]) + int(t["bytes"])]
-        if t["type"] == "BF16":
-            return S._bf16_to_f32(np.frombuffer(raw, "<u2").reshape(t["shape"])), list(t["shape"])
-        if t["type"] == "Q8_0":
-            b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
-            sf = b[:, :2].copy().view("<f2").reshape(-1).astype(np.float32)
-            q = b[:, 2:].view(np.int8).astype(np.float32)
-            return (q * sf[:, None]).reshape(t["shape"]), list(t["shape"])
-        die(f"legacy-pack: dflash2 tensor {name} has type {t['type']}, expected BF16 or Q8_0")
-
-    def encode(name, dtype):
-        v, shape = f32_of(name)
-        if not np.isfinite(v).all():
-            die(f"legacy-pack: dflash2 tensor {name} contains non-finite values")
-        if dtype == "BF16":
-            return np.ascontiguousarray(_bf16_bits(v), dtype="<u2").tobytes(), shape
-        if dtype == "F32":
-            return np.ascontiguousarray(v, dtype="<f4").tobytes(), shape
-        return S.q8_0(v), shape
-
-    items = []
-    fc_shape = list(tensors["fc.weight"]["shape"])
-    if fc_shape != [hidden, hidden * len(targets)]:
-        die(f"legacy-pack: fc.weight shape {fc_shape} != {[hidden, hidden * len(targets)]}")
-    fcv, _ = f32_of("fc.weight")
-    for j in range(len(targets)):
-        items.append((f"fc.{j}.weight", "Q8_0", [hidden, hidden], S.q8_0(fcv[:, j * hidden:(j + 1) * hidden])))
-    for k in tensors:
-        if k == "fc.weight":
-            continue
-        mm = re.fullmatch(r"layers\.(\d+)\.(.+)", k)
-        if mm:
-            rule = _DF_LAYER.get(mm.group(2))
-            if rule is None:
-                die(f"legacy-pack: unexpected dflash2 tensor {k}")
-            name, dtype = f"blk.{mm.group(1)}.{rule[0]}", rule[1]
-        elif k in _DF_GLOBAL:
-            name, dtype = _DF_GLOBAL[k]
-        else:
-            die(f"legacy-pack: unexpected dflash2 tensor {k}")
-        raw, shape = encode(k, dtype)
-        items.append((name, dtype, shape, raw))
-
-    blob = bytearray()
-    tmeta = {}
-    type_ids = {"F32": TYPE_F32, "Q8_0": TYPE_Q8_0, "BF16": TYPE_BF16}
-    for name, dtype, shape, raw in items:
-        blob.extend(b"\0" * ((-len(blob)) % TENSOR_ALIGN))
-        tmeta[name] = {"type": dtype, "type_id": type_ids[dtype], "shape": shape,
-                       "bytes": len(raw), "offset": len(blob)}
-        blob.extend(raw)
-    new_meta = {
-        "section": "dflash2/data", "n_layers": n_layers, "hidden_size": hidden,
-        "intermediate_size": int(df["ff"]), "n_head": int(df["heads"]), "n_head_kv": int(df["kv_heads"]),
-        "head_dim": int(df["head_dim"]), "sliding_window": int(df["window"]), "block_size": int(df["block"]),
-        "is_causal": bool(df.get("causal", True)), "rope_theta": float(df["rope_theta"]),
-        "rms_norm_eps": float(df["eps"]), "mask_token_id": int(df["mask_token_id"]),
-        "conv_kernel_size": 4, "conv_group_size": int(df["conv_group"]),
-        "selector_rank": int(df["rank"]), "selector_top_k": int(df["top_k"]),
-        "logit_softcap": 0.0, "target_layer_ids": targets, "tensors": tmeta,
-    }
-    return bytes(blob), new_meta
-
-
 def add_legacy_pack(a, die) -> None:
-    """--legacy-pack with --into: backfill hc8, gguf_extra and dflash2/data into an existing newer pack."""
+    """--legacy-pack with --into: add hc8 and gguf_extra while retaining the original drafter."""
     pack = pathlib.Path(a.into)
     if not pack.is_file():
         die(f"missing input: {pack}")
@@ -470,9 +360,13 @@ def add_legacy_pack(a, die) -> None:
             "undo directory of that run")
     if undo_dir.exists() and (not undo_dir.is_dir() or any(undo_dir.iterdir())):
         die(f"{undo_dir} holds the undo state of another change; name a new directory")
-    hidden = int(kv.get("qwen4exp.embedding_length") or 0)
-    if not hidden:
-        die(f"{pack}: gguf_kv lacks qwen4exp.embedding_length")
+    df = meta.get("dflash2") or {}
+    if df.get("section") == "dflash2/data" and "target_layer_ids" in df and "target_layers" not in df:
+        die(f"{pack}: incompatible DFlash 2 metadata; restore the original pack with --roll-back")
+    scale = (meta.get("dense_i8") or {}).get("scale", "fp32")
+    scale_dtype = {"fp16": "<f2", "fp32": "<f4"}.get(scale)
+    if scale_dtype is None:
+        die(f"{pack}: dense_i8 scales must be fp16 or fp32")
 
     def dump_meta() -> bytes:
         return json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -488,26 +382,14 @@ def add_legacy_pack(a, die) -> None:
 
     # 2. dense_i8 / head_i8 as GGUF Q8_0 in gguf_extra, registered in meta.tensors
     if "gguf_extra" not in m.names():
-        blob, additions = _gguf_extra_section(m, meta, die)
+        blob, additions = _gguf_extra_section(m, meta, scale_dtype)
         if blob is not None:
             meta.setdefault("tensors", {}).update(additions)
             _append(pack, "gguf_extra", blob, dump_meta(), undo_dir)
             m = ModelFile(str(pack))
-            meta = json.loads(m.read("meta"))
             if not m.verify("gguf_extra"):
                 die(f"{pack}: gguf_extra verification failed; --roll-back puts the file back")
             print(f"legacy-pack: gguf_extra ({len(blob)} bytes, {len(additions)} tensors)")
-
-    # 3. dflash2/data from the pack's tensors-format dflash2 section
-    blob, df_meta = _dflash2_section(m, meta, hidden, die)
-    if blob is not None:
-        meta["dflash2"] = df_meta
-        _append(pack, "dflash2/data", blob, dump_meta(), undo_dir)
-        m = ModelFile(str(pack))
-        meta = json.loads(m.read("meta"))
-        if not m.verify("dflash2/data"):
-            die(f"{pack}: dflash2/data verification failed; --roll-back puts the file back")
-        print(f"legacy-pack: dflash2/data ({len(blob)} bytes)")
 
     ok = all(m.verify(n) for n in m.names())
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections, "

@@ -1,13 +1,13 @@
 name: Bug Report
-description: Report a crash, build failure, speed regression, or unexpected behavior in Basalt-Ada
+description: Report a crash, build failure, speed regression, or unexpected behavior in Basalt-Ampere
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting an issue with Basalt-Ada! Please fill out the details below so we can reproduce it on Ada (`sm_89`) hardware.
-        If you just want to share performance measurements, choose **Benchmark Report** instead.
+        Thanks for reporting an issue with Basalt-Ampere! Please fill out the details below so we can reproduce it on Ampere (`sm_86` / `sm_80`) hardware.
+        If you just want to share performance measurements, choose **Benchmark Report** (or open a benchmark PR under `docs/ampere-community/runs/`).
 
   - type: textarea
     id: description
@@ -40,10 +40,10 @@ body:
       label: Hardware and OS
       description: GPU model + VRAM, CPU, system RAM, OS, and CUDA/driver version if known.
       placeholder: |
-        - GPU: e.g. RTX 4070 Laptop (8 GB, sm_89) / RTX 4070 SUPER (12 GB)
-        - CPU: e.g. i9-14900HX / Ryzen 9 7900X
-        - RAM: e.g. 32 GB
-        - OS: e.g. Windows 11 / NixOS / Ubuntu 24.04
+        - GPU: e.g. RTX 3090 (24 GB, sm_86) / RTX 3060 (12 GB) / A100 (80 GB, sm_80)
+        - CPU: e.g. i7-13700 / Ryzen 9 7950X
+        - RAM: e.g. 64 GB
+        - OS & Driver/CUDA: e.g. Ubuntu 24.04 / Windows 11, driver 595.xx, CUDA 13.5
     validations:
       required: true
 
@@ -51,7 +51,9 @@ body:
     id: commit
     attributes:
       label: Commit hash or release
-      description: Output of `git rev-parse --short HEAD` or release tag.
+      description: Release tag (e.g. `v0.12.0-ampere.2`) or output of `git rev-parse --short HEAD`.
+    validations:
+      required: true
 
   - type: textarea
     id: logs

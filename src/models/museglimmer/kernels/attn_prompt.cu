@@ -9,6 +9,7 @@
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
+#include "basalt/kernels/e4m3.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "kv_fp4.cuh"
@@ -129,10 +130,10 @@ __device__ __forceinline__ void stage_kv_to_fp16_body(const uint8_t* __restrict_
         out = kv4_decode8(codes, sc);
     } else if constexpr (KF == (int) KvType::F8) {
         const uint2 w2 = *reinterpret_cast<const uint2*>(src + h * HD + 8 * g8);
-        const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
-        const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
-        const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
-        const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+        const __half2 a0 = kernels::e4m3x2_f16x2(w2.x);
+        const __half2 a1 = kernels::e4m3x2_f16x2(w2.x >> 16);
+        const __half2 a2 = kernels::e4m3x2_f16x2(w2.y);
+        const __half2 a3 = kernels::e4m3x2_f16x2(w2.y >> 16);
         out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                          *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
     } else {
@@ -296,10 +297,10 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                                       raw[C::kRawCodes + row * 16 + h * (HD / kKvGroup4) + c / 2]);
                 } else if constexpr (KF == (int) KvType::F8) {
                     const uint2 w2 = *reinterpret_cast<const uint2*>(raw + row * HD + 8 * c);
-                    const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
-                    const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
-                    const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
-                    const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+                    const __half2 a0 = kernels::e4m3x2_f16x2(w2.x);
+                    const __half2 a1 = kernels::e4m3x2_f16x2(w2.x >> 16);
+                    const __half2 a2 = kernels::e4m3x2_f16x2(w2.y);
+                    const __half2 a3 = kernels::e4m3x2_f16x2(w2.y >> 16);
                     out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                                      *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
                 } else {

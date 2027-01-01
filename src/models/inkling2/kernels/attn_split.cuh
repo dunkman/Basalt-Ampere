@@ -173,10 +173,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
                 const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const __half2_raw h0 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (ww[j] & 0xFFFFu), __NV_E4M3);
-                    const __half2_raw h1 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (ww[j] >> 16), __NV_E4M3);
-                    vrow[8 * i + 2 * j + 0] = (uint32_t) h0.x | ((uint32_t) h0.y << 16);
-                    vrow[8 * i + 2 * j + 1] = (uint32_t) h1.x | ((uint32_t) h1.y << 16);
+                    const __half2 h0 = kernels::e4m3x2_f16x2(ww[j]);
+                    const __half2 h1 = kernels::e4m3x2_f16x2(ww[j] >> 16);
+                    vrow[8 * i + 2 * j + 0] = *reinterpret_cast<const uint32_t*>(&h0);
+                    vrow[8 * i + 2 * j + 1] = *reinterpret_cast<const uint32_t*>(&h1);
                 }
             }
         }

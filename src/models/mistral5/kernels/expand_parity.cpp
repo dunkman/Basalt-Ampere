@@ -1,6 +1,6 @@
-// mxfp8_to_bf16 and dequant_weights_bf16 against the CPU decoder bit for bit, and the prompt path's dense products below
-// sm_89: the scaled FP16 weights against the CPU decoder, the FP16 and BF16+cuBLAS products against FP64 and the MXFP8
-// product, and a row's independence of the rows beside it.  --bench adds the rates.
+// mxfp8_to_bf16 against the CPU decoder bit for bit, and the prompt path's dense products below sm_89 (prefill/dense_f16):
+// the scaled weights against the CPU decoder, the product against FP64 and the MXFP8 product, and a row's independence of the
+// rows beside it.  --bench adds the rates.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/dense_f16.hpp"
@@ -10,7 +10,6 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
 
 #include <algorithm>
 #include <chrono>
@@ -31,15 +30,6 @@ namespace d16 = basalt::prefill::dense16;
     } while (0)
 
 namespace {
-
-void gemm(cublasHandle_t h, const uint16_t* w, int n, int K, const uint16_t* x, int rows, float* y) {
-    const float one = 1.0f, zero = 0.0f;
-    if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, K, &one, w, CUDA_R_16BF, K, x, CUDA_R_16BF, K, &zero, y,
-                     CUDA_R_32F, n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
-        std::printf("cuBLAS failed\n");
-        std::exit(1);
-    }
-}
 
 template <class F>
 double median_s(F f) {
@@ -141,45 +131,7 @@ int main(int argc, char** argv) {
         cudaFree(dh);
         cudaFree(ds);
     }
-#if BASALT_CUDA_CC < 89
-    {   // dequant_weights_bf16: every code and scale byte, non-multiple row counts and several groups per row, bit for bit
-        const int rows = 257, cols = 384, gpr = cols / 128;
-        std::vector<uint8_t> w((size_t) rows * gpr * 132);
-        for (auto& v : w) v = (uint8_t) rng();
-        for (int b = 0; b < 256; ++b) {
-            for (int i = 0; i < 128; ++i) w[(size_t) b * 132 + 4 + i] = (uint8_t) (i + (b % 2) * 128);
-            for (int s = 0; s < 4; ++s) w[(size_t) (b + 256) * 132 + s] = (uint8_t) b;
-        }
-        uint8_t* dw;
-        uint16_t* dy;
-        CK(cudaMalloc(&dw, w.size()));
-        CK(cudaMalloc(&dy, (size_t) rows * cols * 2));
-        CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
-        mx::dequant_weights_bf16(dw, rows, cols, dy, nullptr);
-        CK(cudaDeviceSynchronize());
-        std::vector<uint16_t> y((size_t) rows * cols);
-        CK(cudaMemcpy(y.data(), dy, y.size() * 2, cudaMemcpyDeviceToHost));
-        long bad = 0;
-        float ref[128];
-        for (int r = 0; r < rows; ++r)
-            for (int g = 0; g < gpr; ++g) {
-                basalt::dequantize_mxfp8(w.data() + ((size_t) r * gpr + g) * 132, ref);
-                for (int i = 0; i < 128; ++i) {
-                    const __nv_bfloat16 h = __float2bfloat16(ref[i]);
-                    uint16_t rv;
-                    std::memcpy(&rv, &h, 2);
-                    bad += rv != y[(size_t) r * cols + (size_t) g * 128 + i];
-                }
-            }
-        std::printf("dequant_weights_bf16 against the CPU decoder: %ld of %d values differ\n", bad, rows * cols);
-        fails += bad != 0;
-        cudaFree(dw);
-        cudaFree(dy);
-    }
-#endif
 
-    cublasHandle_t h;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return 1;
     // the dense shapes of the model's prompt path: [n][K], K a multiple of 128
     const int shapes[][2] = {{18432, 3072}, {4096, 3072}, {3072, 12288}, {512, 3072}};
     for (const auto& s : shapes) {
@@ -199,7 +151,7 @@ int main(int argc, char** argv) {
         for (float& v : x) v = nd(rng);
         uint8_t* dw;
         float *dx, *dy, *sw, *sx;
-        uint16_t *hw, *hx, *dwb, *dxb;
+        uint16_t *hw, *hx;
         void* act;
         int32_t *bounds, *blk;
         const int32_t b2[2] = {0, rows};
@@ -210,20 +162,12 @@ int main(int argc, char** argv) {
         CK(cudaMalloc(&sw, (size_t) n * 4));
         CK(cudaMalloc(&sx, (size_t) rows * 4));
         CK(cudaMalloc(&hx, x.size() * 2));
-        CK(cudaMalloc(&dwb, (size_t) n * K * 2));
-        CK(cudaMalloc(&dxb, x.size() * 2));
         CK(cudaMalloc(&act, mx::act_bytes(rows, K)));
         CK(cudaMalloc(&bounds, 8));
         CK(cudaMalloc(&blk, 8));
         CK(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(bounds, b2, 8, cudaMemcpyHostToDevice));
-        std::vector<uint16_t> xb(x.size());
-        for (size_t i = 0; i < x.size(); ++i) {
-            const __nv_bfloat16 v = __float2bfloat16(x[i]);
-            std::memcpy(&xb[i], &v, 2);
-        }
-        CK(cudaMemcpy(dxb, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice));
         std::vector<double> ref((size_t) check * n);
         for (int r = 0; r < check; ++r)
             for (int c = 0; c < n; ++c) {
@@ -284,50 +228,14 @@ int main(int argc, char** argv) {
         std::printf("  rows alone or in shorter launches: %ld values differ, max abs %.3e\n", differ, worst);
         fails += differ != 0;
 
-        // BF16 expansion and cuBLAS: the dense prompt path below sm_89
-#if BASALT_CUDA_CC < 89
-        const auto expand = [&] { mx::dequant_weights_bf16(dw, n, K, dwb, nullptr); };
-#else
-        const auto expand = [&] { mk::mxfp8_to_bf16(dw, dwb, (int64_t) n * blocks, nullptr); };
-#endif
-        expand();
-        gemm(h, dwb, n, K, dxb, rows, dy);
-        CK(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
-        std::vector<float> bf_y = y;
-        const double bf_err = errors("BF16 expanded, cuBLAS");
-        fails += !(bf_err < 5e-3) || (old_err >= 0 && !(bf_err <= old_err));
-        long bf_differ = 0;
-        double bf_worst = 0;
-        const auto against_bf16 = [&](int first, int count) {
-            gemm(h, dwb, n, K, dxb + (size_t) first * K, count, dy);
-            const int m = std::min(count, check - first);
-            CK(cudaMemcpy(y1.data(), dy, (size_t) m * n * 4, cudaMemcpyDeviceToHost));
-            for (size_t i = 0; i < (size_t) m * n; ++i) {
-                const float was = bf_y[(size_t) first * n + i];
-                bf_differ += std::memcmp(&was, &y1[i], 4) != 0;
-                const double diff = std::fabs((double) was - y1[i]);
-                bf_worst = std::max(bf_worst, std::isfinite(diff) ? diff : INFINITY);
-            }
-        };
-        for (int r = 0; r < check; ++r) against_bf16(r, 1);
-        against_bf16(1, 33);
-        against_bf16(0, 1000);
-        std::printf("  BF16 rows alone or shorter: %ld values differ, max abs %.3e\n", bf_differ, bf_worst);
-        // cuBLAS may sum in a different order for a shorter launch; every value must still be finite and within tolerance.
-        fails += !std::isfinite(bf_worst) || !(bf_worst <= 1e-4 * std::sqrt((double) K));
-
         if (bench) {
             const double te = median_s(scale), tg = median_s([&] { product(0, rows); });
             std::printf("  scale %.0f us, %.0f GB/s read + written; product %.0f us, %.1f TMAC/s\n", te * 1e6,
                         (double) n * blocks * (132 + 256) / te / 1e9, tg * 1e6, 1.0 * rows * n * K / tg / 1e12);
-            const double tbe = median_s(expand), tbg = median_s([&] { gemm(h, dwb, n, K, dxb, rows, dy); });
-            std::printf("  BF16 expand %.0f us, %.0f GB/s; cuBLAS %.0f us, %.1f TFLOP/s\n", tbe * 1e6,
-                        (double) n * blocks * (132 + 256) / tbe / 1e9, tbg * 1e6, 2.0 * rows * n * K / tbg / 1e12);
         }
-        cudaFree(dw), cudaFree(dx), cudaFree(dy), cudaFree(hw), cudaFree(hx), cudaFree(sw), cudaFree(sx);
-        cudaFree(dwb), cudaFree(dxb), cudaFree(act), cudaFree(bounds), cudaFree(blk);
+        cudaFree(dw), cudaFree(dx), cudaFree(dy), cudaFree(hw), cudaFree(hx), cudaFree(sw), cudaFree(sx),
+            cudaFree(act), cudaFree(bounds), cudaFree(blk);
     }
-    cublasDestroy(h);
     std::printf(fails ? "FAIL\n" : "PASS\n");
     return fails ? 1 : 0;
 }

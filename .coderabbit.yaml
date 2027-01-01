@@ -13,7 +13,6 @@ reviews:
     base_branches:
       - "^ampere-sm86$"
   path_filters:
-    - "!docs/community/**"
     - "!third_party/**"
     - "!**/*.lock"
   path_instructions:
@@ -42,7 +41,14 @@ reviews:
         Keep shared code model-agnostic; model-specific logic belongs under src/models/<model>/.
         Flag raw OS calls or OS/compiler #ifdefs (e.g., <windows.h>, stat) outside src/platform/ (enforced by tools/check_platform_boundary.sh).
         Flag any unguarded sm_89+-only layouts (such as s.sparse_down / colmajor_w4) enabled below sm_89 where pre-Ada kernels expect row-major weights.
+    - path: "docs/community/**"
+      instructions: |
+        Basalt-Ampere community benchmark runs belong under docs/ampere-community/runs/<slug>/<id>.json, NOT docs/community/runs/ (which is reserved for upstream syncs).
+        If a PR adds or modifies benchmark JSON files under docs/community/runs/, flag it immediately and ask the author to move the file to docs/ampere-community/runs/<slug>/<id>.json and re-run: python3 tools/check_benchmarks.py docs/ampere-community
+    - path: "docs/ampere-community/runs/**"
+      instructions: |
+        Verify this benchmark submission PR only adds/updates generated JSON run files under docs/ampere-community/runs/ (no unrelated code changes, no hand-edited throughput numbers, valid submitter/notes).
     - path: "tests/**"
       instructions: |
         Kernel changes should include parity tests (vs existing Basalt kernel and double-precision CPU reference).
-        Tests exercising sm_89+- or sm_90+-only hardware features (FP8 MMA, TMA, clusters) should cleanly return 77 (SKIP) on sm_86/sm_80 instead of failing.
+        Tests exercising sm_89+- or sm_90+-only hardware features (FP8 MMA, TMA, clusters) or kernels requiring more dynamic shared memory than sm_86/sm_89 opt-in supports (cudaDevAttrMaxSharedMemoryPerBlockOptin < required) must cleanly return 77 (SKIP) on sm_86/sm_80 instead of aborting.

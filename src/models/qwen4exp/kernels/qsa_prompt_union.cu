@@ -133,7 +133,12 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 }  // namespace basalt::kernels
 
 #include "qsa_prompt_union_tile.cuh"
+#if BASALT_CUDA_CC < 90
 #include "qsa_prompt_union_ada.cuh"
+constexpr bool kIntegerQk = true;
+#else
+constexpr bool kIntegerQk = false;
+#endif
 #include "qsa_prompt_union_split_d.cuh"
 #include "qsa_prompt_union_nvfp4.cuh"
 
@@ -158,12 +163,6 @@ bool split_d_ready() {
     }
     return true;
 }
-// The walk's kernel and shared memory: kIntegerQk builds sum an int8 pool's QK as integers.
-#if BASALT_CUDA_CC < 90
-constexpr bool kIntegerQk = true;
-#else
-constexpr bool kIntegerQk = false;
-#endif
 template <bool Q8, bool GATE, bool BF> constexpr auto union_attn() {
     if constexpr (Q8 && kIntegerQk) return union_attn_i8_kernel<GATE, BF>;
     else return union_attn_kernel<Q8, GATE, BF>;
@@ -242,7 +241,8 @@ bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tile
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
     if (!union_attn_ready<Q8, GATE, BF>()) return false;
     auto* kernel = union_attn<Q8, GATE, BF>();
-    kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, kUnionSmem<Q8>, st>>>(
+    const int threads = (Q8 && kIntegerQk) ? 256 : 512;
+    kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), threads, kUnionSmem<Q8>, st>>>(
         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }

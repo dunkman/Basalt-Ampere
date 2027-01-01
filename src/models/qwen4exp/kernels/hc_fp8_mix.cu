@@ -21,6 +21,7 @@
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
 #include "basalt/kernels/e4m3.cuh"
 #include "basalt/log.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -76,12 +77,25 @@ std::unordered_map<int, char*> g_scratch;   // by device
 int g_slot = 0;
 
 // the current device's scratch, allocated with its first copy (the reads may run inside a graph capture)
-char* scratch_base(bool allocate) {
+char* try_scratch_base(bool allocate, int* dev_out = nullptr) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (dev_out != nullptr) *dev_out = dev;
     std::lock_guard<std::mutex> lock(g_mu);
     char*& base = g_scratch[dev];
-    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) base = nullptr;
+    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        base = nullptr;
+    }
+    return base;
+}
+
+char* scratch_base() {
+    int dev = 0;
+    char* base = try_scratch_base(false, &dev);
     if (base == nullptr) {
         basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();
@@ -90,7 +104,7 @@ char* scratch_base(bool allocate) {
 }
 
 Scratch scratch_at(int slot) {
-    char* p = scratch_base(false) + (std::size_t) slot * kSlotBytes;
+    char* p = scratch_base() + (std::size_t) slot * kSlotBytes;
     Scratch s;
     s.codes = reinterpret_cast<std::uint8_t*>(p);
     s.controls = reinterpret_cast<float*>(p + kCodesBytes);
@@ -274,7 +288,8 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
         r.down = d->second;
         r.up = u->second;
     }
-    if (a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
+    if ((a.tap_bf16 != nullptr && a.tap_ld < a.n_embd) ||
+        a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
         (a.c_parts != nullptr && (a.c_k < 1 || a.c_k > kMaxParts)) ||
         (a.w_inject != nullptr && a.inject_out == nullptr)) {
         basalt::log::error("basalt", "hc read: invalid read (%d tokens at width %d)", a.T, a.n_embd);
@@ -290,10 +305,11 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    scratch_base(true);
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (try_scratch_base(true) == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
 }
 
 bool hc_fp8_mix_has(const void* w) {
@@ -311,6 +327,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+    if (a.tap_bf16 != nullptr) copy_2d_f32_to_bf16(a.tap_bf16, a.tap_ld, a.mixed, a.n_embd, a.T, stream);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
@@ -346,6 +363,8 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
 }
 
 }  // namespace hc_fp8_mix_internal
+
+std::uint64_t hc_fp8_mix_scratch_bytes() { return (std::uint64_t) (kSlots * kSlotBytes); }
 
 }  // namespace basalt::kernels
 #else
@@ -404,9 +423,11 @@ AdaScratch ada_scratch(bool allocate) {
         if (cudaMalloc(&base, norm_bytes + lo_bytes) == cudaSuccess) {
             s.normalized = reinterpret_cast<Bf*>(base);
             s.lo = reinterpret_cast<float*>(base + norm_bytes);
+        } else {
+            (void) cudaGetLastError();
         }
     }
-    if (s.normalized == nullptr) {
+    if (s.normalized == nullptr && !allocate) {
         basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();
     }
@@ -682,12 +703,26 @@ __global__ void __launch_bounds__(32 * kAdaUpWarps) ada_up_mix_fp8_kernel(const 
         if (lane == 0) mixed[(std::int64_t) (t0 + t) * kAdaWidth + j] = sum * 0.25f;
     }
 }
+
+__global__ void ada_tap_bf16_kernel(const float* __restrict__ src, std::uint16_t* __restrict__ dst,
+                                    int width, std::int64_t ld) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (d < width)
+        dst[(std::int64_t) t * ld + d] = __bfloat16_as_ushort(__float2bfloat16_rn(src[(std::int64_t) t * width + d]));
+}
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    ada_scratch(true);
+std::uint64_t hc_fp8_mix_scratch_bytes() {
+    return (std::size_t) kAdaMaxColumns * kAdaTotal * sizeof(Bf) +
+           (std::size_t) kAdaMaxColumns * kAdaRank * sizeof(float);
+}
+
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (ada_scratch(true).normalized == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
 }
 
 bool hc_fp8_mix_has(const void* w) {
@@ -737,6 +772,10 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     default: launch_up.template operator()<kAdaTile>(); break;
     }
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+    if (a.tap_bf16 != nullptr) {
+        const std::int64_t ld = a.tap_ld > 0 ? a.tap_ld : a.n_embd;
+        ada_tap_bf16_kernel<<<dim3((a.n_embd + 255) / 256, a.T), 256, 0, stream>>>(a.mixed, a.tap_bf16, a.n_embd, ld);
+    }
     return cudaGetLastError() == cudaSuccess;
 }
 

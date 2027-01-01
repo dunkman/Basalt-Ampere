@@ -10,16 +10,6 @@ namespace {
 
 // One code point as GBNF character-class text.
 std::string class_cp(uint32_t cp) {
-    if (cp >= 0xD800u && cp <= 0xDFFFu) {
-        // A GBNF \u escape represents surrogate endpoints without emitting invalid raw UTF-8.
-        static const char* hexd = "0123456789abcdef";
-        std::string out = "\\u";
-        out += hexd[(cp >> 12) & 0xF];
-        out += hexd[(cp >> 8) & 0xF];
-        out += hexd[(cp >> 4) & 0xF];
-        out += hexd[cp & 0xF];
-        return out;
-    }
     switch (cp) {
         case '"': return "\\\"";
         case '\\': return "\\\\";
@@ -55,94 +45,32 @@ std::vector<std::pair<uint32_t, uint32_t>> complement_ranges(const std::vector<s
     return out;
 }
 
-// A contiguous set of hexadecimal digit values, with both cases for A-F.
-std::string hex_class_range(uint32_t lo, uint32_t hi) {
+// A hex digit value set as GBNF class text over 0-9a-fA-F (both cases).
+std::string hex_digit_class(uint32_t mask) {
     CharSet digits;
-    for (uint32_t v = lo;; ++v) {
+    for (uint32_t v = 0; v < 16; ++v) {
+        if (!(mask & (1u << v))) continue;
         if (v < 10) digits.add('0' + v, '0' + v);
         else {
             digits.add('a' + v - 10, 'a' + v - 10);
             digits.add('A' + v - 10, 'A' + v - 10);
         }
-        if (v == hi) break;
     }
     return class_text(digits.ranges, false);
 }
 
-std::string hex_wildcard(int digits) {
-    std::vector<std::string> parts;
-    for (int i = 0; i < digits; ++i) parts.push_back("[0-9a-fA-F]");
-    return join(parts, " ");
-}
-
-// Fixed-width hexadecimal interval as a small set of GBNF alternatives. Each returned string contains
-// exactly `digits` digit classes/literals. Both hexadecimal cases are accepted by hex_class_range().
-std::vector<std::string> hex_interval(uint32_t lo, uint32_t hi, int digits) {
-    if (digits == 0) return {""};
-    const uint32_t max = (1u << (digits * 4)) - 1;
-    if (lo == 0 && hi == max) return {hex_wildcard(digits)};
-
-    const uint32_t block = 1u << ((digits - 1) * 4);
-    const uint32_t lo_digit = lo / block, hi_digit = hi / block;
-    auto prepend = [](const std::string& prefix, const std::vector<std::string>& suffixes) {
-        std::vector<std::string> out;
-        for (const auto& suffix : suffixes) out.push_back(prefix + (suffix.empty() ? "" : " " + suffix));
-        return out;
-    };
-
-    if (lo_digit == hi_digit) {
-        return prepend(hex_class_range(lo_digit, lo_digit), hex_interval(lo % block, hi % block, digits - 1));
-    }
-
-    // If both ends cover complete suffixes, all high digits form one class and the suffix is unrestricted.
-    if (lo % block == 0 && hi % block == block - 1) {
-        std::string out = hex_class_range(lo_digit, hi_digit);
-        if (digits > 1) out += " " + hex_wildcard(digits - 1);
-        return {out};
-    }
-
+// \u00XX encodings of the control range [lo, hi] (both hex cases), as GBNF alternatives.
+std::vector<std::string> u00_alternatives(uint32_t lo, uint32_t hi) {
     std::vector<std::string> out;
-    // The low partial block, any complete middle blocks, and the high partial block.
-    auto lower = hex_interval(lo % block, block - 1, digits - 1);
-    auto lower_out = prepend(hex_class_range(lo_digit, lo_digit), lower);
-    out.insert(out.end(), lower_out.begin(), lower_out.end());
-    if (lo_digit + 1 < hi_digit) {
-        std::string middle = hex_class_range(lo_digit + 1, hi_digit - 1);
-        if (digits > 1) middle += " " + hex_wildcard(digits - 1);
-        out.push_back(middle);
-    }
-    auto upper = hex_interval(0, hi % block, digits - 1);
-    auto upper_out = prepend(hex_class_range(hi_digit, hi_digit), upper);
-    out.insert(out.end(), upper_out.begin(), upper_out.end());
-    return out;
-}
-
-// The JSON \uXXXX encoding of a BMP code-point range, excluding surrogate code points.
-std::vector<std::string> unicode_alternatives(uint32_t lo, uint32_t hi) {
-    std::vector<std::string> out;
-    for (const auto& pattern : hex_interval(lo, hi, 4)) out.push_back("\"\\\\u\" " + pattern);
-    return out;
-}
-
-void append_unicode_alternatives(const CharSet& s, std::vector<std::string>& parts) {
-    for (const auto& r : s.ranges) {
-        const uint32_t hi = (std::min)(r.second, 0xFFFFu);
-        if (r.first > hi) continue;
-        if (r.first < 0xD800u) {
-            const uint32_t end = (std::min)(hi, 0xD7FFu);
-            if (r.first <= end) {
-                auto alts = unicode_alternatives(r.first, end);
-                parts.insert(parts.end(), alts.begin(), alts.end());
-            }
+    for (uint32_t nib = 0; nib <= 1; ++nib) {
+        uint32_t mask = 0;
+        for (uint32_t d = 0; d < 16; ++d) {
+            uint32_t cp = (nib << 4) | d;
+            if (cp >= lo && cp <= hi) mask |= 1u << d;
         }
-        if (hi >= 0xE000u) {
-            const uint32_t begin = (std::max)(r.first, 0xE000u);
-            if (begin <= hi) {
-                auto alts = unicode_alternatives(begin, hi);
-                parts.insert(parts.end(), alts.begin(), alts.end());
-            }
-        }
+        if (mask) out.push_back("\"\\\\u00" + std::string(1, char('0' + nib)) + "\" " + hex_digit_class(mask));
     }
+    return out;
 }
 
 }  // namespace
@@ -193,17 +121,8 @@ CharSet shorthand_set(char c, bool negated) {
             s.add('_', '_');
             break;
         case 's':
-            // ECMAScript WhiteSpace and LineTerminator code points.
             s.add(' ', ' ');
             s.add(0x09, 0x0D);
-            s.add(0x00A0, 0x00A0);
-            s.add(0x1680, 0x1680);
-            s.add(0x2000, 0x200A);
-            s.add(0x2028, 0x2029);
-            s.add(0x202F, 0x202F);
-            s.add(0x205F, 0x205F);
-            s.add(0x3000, 0x3000);
-            s.add(0xFEFF, 0xFEFF);
             break;
         default: break;
     }
@@ -211,23 +130,37 @@ CharSet shorthand_set(char c, bool negated) {
     return s;
 }
 
-// One atom matching the JSON encoding of one character of the set. Raw printable characters stay in a
-// class; JSON short escapes and \uXXXX alternatives are joined with it when needed.
+// The JSON encoding of one decoded character as GBNF string content: raw UTF-8 for printable characters
+// other than the quote and backslash, the short escapes, and \u00XX for the remaining control bytes.
+std::string json_encode_literal(uint32_t cp) {
+    switch (cp) {
+        case '"': return "\\\\\\\"";
+        case '\\': return "\\\\\\\\";
+        case 0x08: return "\\\\b";
+        case 0x09: return "\\\\t";
+        case 0x0A: return "\\\\n";
+        case 0x0C: return "\\\\f";
+        case 0x0D: return "\\\\r";
+        default: break;
+    }
+    if (cp < 0x20) {
+        static const char* hexd = "0123456789abcdef";
+        return std::string("\\\\u00") + hexd[cp >> 4] + hexd[cp & 0xF];
+    }
+    return cpt_to_utf8(cp);
+}
+
+// One atom matching the JSON encoding of one character of the set. A set without JSON specials keeps the
+// plain class form; otherwise the raw class is joined with the escape alternatives it needs.
 std::string charset_to_gbnf(const CharSet& s) {
     CharSet raw;
-    auto add_raw = [&](uint32_t lo, uint32_t hi) {
-        if (lo > hi) return;
-        // cpt_to_utf8() is for Unicode scalar values, not surrogate code points.
-        if (lo < 0xD800u) raw.add(lo, (std::min)(hi, 0xD7FFu));
-        if (hi >= 0xE000u) raw.add((std::max)(lo, 0xE000u), hi);
-    };
     for (const auto& r : s.ranges) {
-        // The printable pieces of the range: without control bytes, the quote, or the backslash.
+        // the printable pieces of the range: without the control bytes, the quote, or the backslash
         for (const auto& piece : std::vector<std::pair<uint32_t, uint32_t>>{
                  {(std::max)(r.first, 0x20u), (std::min)(r.second, 0x21u)},
                  {(std::max)(r.first, 0x23u), (std::min)(r.second, 0x5Bu)},
                  {(std::max)(r.first, 0x5Du), r.second}}) {
-            add_raw(piece.first, piece.second);
+            if (piece.first <= piece.second) raw.add(piece.first, piece.second);
         }
     }
     std::vector<std::string> parts;
@@ -240,10 +173,31 @@ std::string charset_to_gbnf(const CharSet& s) {
     std::string letters;
     for (const auto& sc : shorts) if (s.contains(sc.first)) letters += class_cp(sc.second);
     if (!letters.empty()) parts.push_back("\"\\\\\" [" + letters + "]");
-    append_unicode_alternatives(s, parts);
-    if (parts.empty()) return "[^\\U00000000-\\U0010FFFF]";
-    // Only a bare class is one atom; a lone escape alternative is a sequence and keeps its grouping
-    // so a following quantifier binds to the whole encoded character.
+    // the control bytes without a short escape, as \u00XX ranges
+    CharSet ctl;
+    for (const auto& r : s.ranges) {
+        uint32_t lo = (std::max)(r.first, 0u), hi = (std::min)(r.second, 0x1Fu);
+        if (lo <= hi) ctl.add(lo, hi);
+    }
+    for (uint32_t cp : {0x08u, 0x09u, 0x0Au, 0x0Cu, 0x0Du}) {
+        // remove the short-escape control bytes: split around each
+        std::vector<std::pair<uint32_t, uint32_t>> kept;
+        for (const auto& r : ctl.ranges) {
+            if (cp < r.first || cp > r.second) kept.push_back(r);
+            else {
+                if (r.first < cp) kept.emplace_back(r.first, cp - 1);
+                if (cp < r.second) kept.emplace_back(cp + 1, r.second);
+            }
+        }
+        ctl.ranges = std::move(kept);
+    }
+    for (const auto& r : ctl.ranges) {
+        auto alts = u00_alternatives(r.first, r.second);
+        parts.insert(parts.end(), alts.begin(), alts.end());
+    }
+    if (parts.empty()) return "[]";
+    // only a bare class is one atom; a lone escape alternative is a sequence and keeps its grouping
+    // so a following quantifier binds to the whole encoded character
     if (parts.size() == 1 && !raw.empty()) return parts[0];
     return "(" + join(parts, " | ") + ")";
 }

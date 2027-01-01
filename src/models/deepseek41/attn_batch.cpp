@@ -6,12 +6,14 @@
 // sub-chunk are staged in a larger ring than the decode ring, which still receives the rows decode will read.
 #include "models/deepseek41/attn_batch.hpp"
 
+#include "basalt/adapter/apply.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_attn.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/dense_i8.hpp"
 #include "models/deepseek41/attn_dense.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
@@ -20,6 +22,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <atomic>
+#include <mutex>
+#include <vector>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -33,7 +39,8 @@ int kv_source(int il) {
 }
 IndexMode index_mode(int il) { return il == 20 ? IndexMode::Level1 : il > 20 ? IndexMode::Level2 : IndexMode::Full; }
 
-constexpr int kSub = prefillp::kAttnSub;   // tokens per dense sub-chunk
+constexpr int kSub = kAttnBatchRows;
+static_assert(kSub == prefillp::kAttnSub);
 // MXFP8 products launch one block per 128 rows of weights and of tokens, so sub-chunk pieces of the small matrices leave
 // SMs idle. These run over several sub-chunks at once: wkv and wq_a ahead of them, wo_b behind them.
 constexpr int kMxfp8 = 46;   // ggml type
@@ -43,9 +50,9 @@ constexpr size_t kIndexBudget = 160u << 20;   // bytes of indexer workspace
 
 // Device bytes of the buffers that do not grow with the chunk, in the order init allocates them.
 struct Sizes {
-    size_t xq, kvraw, qr, q, attn, oa, ident, wbnd, stage, mws, cws, iws, fixed;
+    size_t xq, kvraw, qr, q, attn, oa, ident, wbnd, stage, mws, cws, iws, fixed, ad_z;
 };
-Sizes sizes(CacheFormat f, prefillp::AttnPieces piece = {}) {
+Sizes sizes(CacheFormat f, int adapter_rank, prefillp::AttnPieces piece = {}) {
     namespace mmq = basalt::prefill::mmq;
     const size_t S = kSub;
     const size_t In = (size_t) piece.in, Out = (size_t) piece.out;
@@ -65,16 +72,18 @@ Sizes sizes(CacheFormat f, prefillp::AttnPieces piece = {}) {
     z.cws = compress_batch_workspace_bytes(kSub);
     z.iws = kIndexBudget;
     z.fixed = (size_t) (kAttnGroups * S + 16) * 4;   // each of the two sub-chunk sizes' index arrays
+    z.ad_z = adapter_rank > 0 ? kernels::adapter::scratch_floats(2, kSub, adapter_rank) * 4 : 0;
     return z;
 }
 // per token of the chunk: positions, window bounds, both visible-row limits, top-k ids and count, candidates and count
-constexpr size_t kTokenBytes = 4 * (7 + kTopK + 1 + kMaxCandBlocks + 1);
+constexpr size_t kTokenBytes = 4 * (5 + kTopK + 1 + kMaxCandBlocks + 1);
 
 class Impl final : public AttnBatch {
 public:
-    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos) : m_(m), g_(m.geo()), c_(c), cap_(cap), max_pos_(max_pos) {}
+    Impl(const DsModel& m, const AttnCaches& c, int cap, int max_pos)
+        : m_(m), g_(m.geo()), c_(c), dev_(m.device()), cap_(cap), max_pos_(max_pos) {}
     ~Impl() override {
-        core::OnDevice g(m_.device());
+        core::OnDevice g(dev_);
         if (pos_copied_) {
             if (pos_live_) cudaEventSynchronize(pos_copied_);
             cudaEventDestroy(pos_copied_);
@@ -86,6 +95,7 @@ public:
     }
 
     bool init(std::string& err) {
+        cudaGetDevice(&dev_);
         namespace mmq = basalt::prefill::mmq;
         // Unlike the norm and compressor tensors, these five projections go
         // straight to MMQ. Check before quantize selects its activation layout.
@@ -104,15 +114,17 @@ public:
         const size_t C = (size_t) cap_;
         uint64_t in_bytes = 0, out_bytes = 0;
         attn_batch_wide_bytes(m_.pack(), in_bytes, out_bytes);
-        const Sizes z = sizes(c_.format, prefillp::attn_pieces(in_bytes != 0, out_bytes != 0, cap_));
+        piece_ = prefillp::attn_pieces(in_bytes != 0, out_bytes != 0, cap_);
+        const Sizes z = sizes(c_.format, g_.adapter_rank, piece_);
         bool ok = alloc(&xq_, z.xq) && alloc(&kvraw_, z.kvraw) && alloc(&qr_, z.qr) && alloc(&q_, z.q) &&
                   alloc(&attn_, z.attn) && alloc(&oa_, z.oa) && alloc(&ident_, z.ident) &&
                   alloc(&wbnd_, z.wbnd) && alloc(&stage_, z.stage) &&
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && alloc(&iws_, z.iws) &&
-                  alloc(&d_pos_buf_, 7 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
+                  alloc(&d_pos_buf_, 5 * C * 4) && alloc(&ids_, C * kTopK * 4) && alloc(&idn_, C * 4) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
-                  cudaHostAlloc((void**) &h_pos_, 7 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
+                  cudaHostAlloc((void**) &h_pos_, 5 * C * 4, cudaHostAllocPortable) == cudaSuccess &&
                   cudaEventCreateWithFlags(&pos_copied_, cudaEventDisableTiming) == cudaSuccess;
+        if (ok && z.ad_z > 0) ok = alloc(&ad_z_, z.ad_z);
         if (ok) {
             d_pos_ = d_pos_buf_;
             d_start_ = d_pos_ + C;
@@ -145,8 +157,8 @@ public:
             const DevTensor* w = m_.tensor(il, n);
             return w && w->type == kMxfp8;
         };
-        const int in = wide("attn_kv.weight") && wide("attn_q_a.weight") ? prefillp::kAttnWideIn : kSub;
-        const int behind = wide("attn_output_b.weight") ? prefillp::kAttnWideOut : kSub;
+        const int in = wide("attn_kv.weight") && wide("attn_q_a.weight") ? piece_.in : kSub;
+        const int behind = wide("attn_output_b.weight") ? piece_.out : kSub;
         for (int w0 = 0; w0 < T; w0 += in) {
             const int W = std::min(in, T - w0);
             if (!dense_kq(il, W, x + (size_t) w0 * kAttnEmbd, stream, err)) return false;
@@ -176,13 +188,34 @@ public:
         return true;
     }
 
-    void window_floor(int64_t floor, int layer) override {
-        if (floor != floor_) chunk_n_ = 0;   // the clipped bounds are of the old floor: the next call uploads again
-        floor_ = floor;
-        floor_layer_ = layer;
+    float* adapter_scratch() const override { return ad_z_; }
+
+    void rebind(const AttnCaches& caches) override {
+        detach();
+        c_ = caches;
+    }
+
+    void detach() override {
+        core::OnDevice g(dev_);
+        if (pos_live_) {
+            cudaEventSynchronize(pos_copied_);
+            pos_live_ = false;
+        }
+        c_ = {};
+        chunk_pos0_ = -1;
+        chunk_n_ = 0;
     }
 
 private:
+    // the steps of the conversation's adapter, behind the products that read x
+    void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int S, void* stream) {
+        if (!c_.adapter || *c_.adapter < 0) return;
+        const adapter::Bank& bank = *m_.adapters();
+        std::vector<adapter::Step> steps;
+        for (const auto& [at, y] : to) steps.push_back({place_of(il, at), y, bank.places().list[(size_t) place_of(il, at)].out});
+        adapter::chunk(bank, m_.card_device(m_.card_of(il)), *c_.adapter, steps, x, adapter::Num::F32, adapter::Num::F32, S, ad_z_, stream);
+    }
+
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {
         if (pos_live_) cudaEventSynchronize(pos_copied_);
@@ -198,16 +231,13 @@ private:
             n[t] = p - start[t] + 1;
             l1[t] = p + 1;
             l2[t] = (p + 1) / 2;
-            const int32_t cs = p >= floor_ ? (int32_t) std::max<int64_t>(start[t], floor_) : start[t];
-            h_pos_[5 * T + t] = cs;
-            h_pos_[6 * T + t] = p - cs + 1;
         }
         d_pos_ = d_pos_buf_;
         d_start_ = d_pos_ + T;
         d_n_ = d_start_ + T;
         d_lim_[0] = d_n_ + T;
         d_lim_[1] = d_lim_[0] + T;
-        cudaMemcpyAsync(d_pos_buf_, h_pos_, (size_t) 7 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(d_pos_buf_, h_pos_, (size_t) 5 * (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st);
         cudaEventRecord(pos_copied_, st);
         pos_live_ = true;
         chunk_pos0_ = pos0;
@@ -248,8 +278,27 @@ private:
         return wbnd_;
     }
 
-    // y[S][rows] = x . W^T for one dense matrix (x already quantized for its type)
-    void gemm(const DevTensor* w, int rows, int cols, const void* xq, int S, float* dst, void* stream) {
+    // y[S][rows] = x . W^T for one dense matrix (x already quantized for its type). With groups > 1 the matrix is
+    // block-diagonal: group g takes rows [g * S, (g + 1) * S) of xq and scatters its rows through ids.
+    // BASALT_DENSE_I8=1, a Q8_0 weight of a kernel shape (K % 256, N % 128) and a card whose opt-in shared memory
+    // holds the tile: the int8 tensor-core path instead, reading the Q8_0 blocks in place, bit-identical with MMQ.
+    // Other shapes and cards stay on MMQ.
+    void gemm(const DevTensor* w, int rows, int cols, const void* xq, int S, float* dst, void* stream,
+              int groups = 1, const int32_t* ids = nullptr, const int32_t* bounds = nullptr) {
+        namespace di8 = basalt::prefill::dense_i8;
+        if (di8::active() && di8::supported(w->type)) {
+            // usable() cuts shapes and cards that cannot hold the tile before any launch; a false gemm is a
+            // failed launch: the product falls through to MMQ, whose rows are then the window's
+            if (di8::usable(w->type, rows, cols, groups) &&
+                di8::gemm(w->ptr, rows, cols, groups, dst, xq, S, (int64_t) rows * (groups > 1 ? groups : 1), stream))
+                return;
+            static std::atomic<bool> warned {false};   // once per process: the next pack gets a hint by name
+            if (!warned.exchange(true, std::memory_order_relaxed))
+                basalt::log::warn("basalt deepseek41",
+                                  "BASALT_DENSE_I8: a Q8_0 dense weight of shape %dx%d (groups %d) is outside the "
+                                  "int8 kernel shapes or its shared memory (K %% 256 == 0, N %% 128 == 0) - it stays on MMQ",
+                                  cols, rows, groups);
+        }
         namespace mmq = basalt::prefill::mmq;
         mmq::Product p;
         p.w = w->ptr;
@@ -257,11 +306,11 @@ private:
         p.w_rows = rows;
         p.w_cols = cols;
         p.expert_bytes = mmq::matrix_bytes(w->type, rows, cols);
-        p.n = 1;
+        p.n = groups;
         p.xq = xq;
-        p.bounds = row_bounds(S, stream);
-        p.ids = ident_;
-        p.total_rows = S;
+        p.bounds = bounds ? bounds : row_bounds(S, stream);
+        p.ids = ids ? ids : ident_;
+        p.total_rows = (int64_t) groups * S;
         p.max_rows = S;
         p.dst = dst;
         p.ld_dst = rows;
@@ -281,6 +330,7 @@ private:
         gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
         if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
         gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         return true;
     }
 
@@ -295,6 +345,7 @@ private:
         rms_norm_rows(qr, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
         mmq::quantize(qr, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
         gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        adapt(il, {{At::Qb, q_}}, qr, S, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, d_pos_ + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
         return true;
@@ -310,21 +361,7 @@ private:
         }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
         mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = dst;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
+        gemm(oa, kAttnOutRank, kAttnGroupIn, xq_, S, dst, stream, kAttnGroups, wo_ids_, bounds_ + 2);
         return true;
     }
 
@@ -338,6 +375,8 @@ private:
         }
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        adapt(il, {{At::Out, out}}, oa_, S, stream);
+        adapt(il, {{At::OutAfter, out}}, out, S, stream);
         return true;
     }
 
@@ -382,14 +421,12 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        const bool clip = floor_ > 0 && il >= floor_layer_;   // the second pair of window bounds starts at the floor
-        const int32_t *d_pos = d_pos_ + s0, *d_start = (clip ? d_pos_ + 5 * (size_t) chunk_n_ : d_start_) + s0,
-                      *d_n = (clip ? d_pos_ + 6 * (size_t) chunk_n_ : d_n_) + s0;
+        const int32_t *d_pos = d_pos_ + s0, *d_start = d_start_ + s0, *d_n = d_n_ + s0;
         const int32_t* d_lim = ratio ? d_lim_[ratio == 2 ? 1 : 0] + s0 : nullptr;
         const int64_t p0 = pos0 + s0, pos_last = p0 + S - 1;
         uint8_t* ring = (*c_.ring)[(size_t) il];
 
-        const int64_t lo = std::max<int64_t>({0, p0 - (kWindow - 1), clip && p0 >= floor_ ? floor_ : 0});
+        const int64_t lo = std::max<int64_t>(0, p0 - (kWindow - 1));
         window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
         kv_window_stage(kvraw, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
                         std::max(0, S - kWindowSlots), c_.format, stream);
@@ -472,36 +509,37 @@ private:
     const DsModel& m_;
     const Geometry& g_;
     AttnCaches c_;
+    int dev_ = 0;
     int cap_, max_pos_;
     int64_t chunk_pos0_ = -1;
     int chunk_n_ = 0;
-    int64_t floor_ = 0;
-    int floor_layer_ = 0;
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
-    float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
+    float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr, *ad_z_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;
     cudaEvent_t pos_copied_ = nullptr;
     bool pos_live_ = false;
     int32_t *d_pos_ = nullptr, *d_start_ = nullptr, *d_n_ = nullptr, *d_lim_[2] = {nullptr, nullptr}, *ids_ = nullptr,
             *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr, *ident_ = nullptr, *wbnd_ = nullptr,
             *wo_ids_ = nullptr, *bounds_ = nullptr;
+    prefillp::AttnPieces piece_;   // the tokens the buffers of the wide products hold
     basalt::prefill::mmq::Context ctx_;
 };
 
 }  // namespace
 
-uint64_t attn_batch_fixed_bytes(CacheFormat format) {
-    const Sizes z = sizes(format);
-    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.wbnd + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed;
+uint64_t attn_batch_fixed_bytes(CacheFormat format, int adapter_rank) {
+    const Sizes z = sizes(format, adapter_rank);
+    return z.xq + z.kvraw + z.qr + z.q + z.attn + z.oa + z.ident + z.wbnd + z.stage + z.mws + z.cws + z.iws + 2 * z.fixed + z.ad_z;
 }
 
 uint64_t attn_batch_token_bytes() { return kTokenBytes; }
 
 void attn_batch_wide_bytes(const Pack& pack, uint64_t& in, uint64_t& out) {
     in = out = 0;
+    if (pack.geo.adapter_rank > 0) return;   // an adapter's scratch holds one sub-chunk
     for (int il = 0; il < pack.geo.n_layers; ++il) {
         const auto mxfp8 = [&](const char* n) {
             const auto* w = pack.find(il, n);

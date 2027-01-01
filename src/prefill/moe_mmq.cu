@@ -1,6 +1,8 @@
 // src/prefill/moe_mmq.cu - see include/basalt/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) lives in
 // src/prefill/mmq/; mmq_host.cu supplies the host symbols it references.
 #include "moe_mxfp4_i8.hpp"
+#include "moe_mxfp4_i8_v2.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -8,11 +10,28 @@
 #include "mmq/quantize.cuh"
 
 #include <cstdio>
+#include <vector>
+#include <cmath>
 #include <cstdlib>
 #include <type_traits>
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::mmq {
+
+namespace {
+// the S7 gate, read once: --int8-moe on switches the row-major MXFP4 tiles onto the int8 tensor-core path; the
+// choice is logged once so the run's log records which path served it.
+bool int8_mma_enabled() {
+    static const bool on = [] {
+        const bool v = basalt::core::diagnostics().int8_moe;
+        basalt::log::info("basalt", "prefill mmq: row-major MXFP4 experts on the %s",
+                          v ? "int8 tensor-core path (--int8-moe on)" : "existing mxfp4 products");
+        return v;
+    }();
+    return on;
+}
+}  // namespace
+
 namespace {
 
 void ck(cudaError_t e, const char* what) {
@@ -170,6 +189,7 @@ unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 template <class F>
 void with_type(ggml_type t, F&& f) {
     switch (t) {
+        case GGML_TYPE_Q1_0: f(std::integral_constant<ggml_type, GGML_TYPE_Q1_0>{}); break;
         case GGML_TYPE_Q2_0: f(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{}); break;
         case GGML_TYPE_IQ1_S: f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_S>{}); break;
         case GGML_TYPE_IQ1_M: f(std::integral_constant<ggml_type, GGML_TYPE_IQ1_M>{}); break;
@@ -203,6 +223,7 @@ bool built() { return true; }
 bool supported(int t) {
     if (t == kMxfp8) return true;
     switch ((ggml_type) t) {
+        case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
@@ -330,6 +351,12 @@ void Context::run(const Product& p, void* stream) {
         mxfp8::run(m, stream);
         return;
     }
+    // S7 (experimental): the int8 tensor-core path for row-major MXFP4 tiles, switched on by --int8-moe on; colmajor
+    // weights and the squared ReLU stay with mxfp4_run.
+    if (int8_mma_enabled() && p.type == GGML_TYPE_MXFP4 && !p.colmajor_w4 && !p.relu2_q8 && mxfp4_v2_fits(p)) {
+        mxfp4_v2_run(p, stream);
+        return ck(cudaGetLastError(), "mxfp4 int8 v2");
+    }
     // from sm_89 on only the squared ReLU epilogue comes here: MMQ's tiles are faster on sm_89 (later ones not measured)
     if (p.type == GGML_TYPE_MXFP4 && (p.colmajor_w4 || BASALT_CUDA_CC < 89 || p.relu2_q8) && mxfp4_fits(p)) {
         mxfp4_run(p, stream);
@@ -375,10 +402,10 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
-void load(int t, int64_t w_rows, bool pointer_weights) {
+void load(int t, int64_t w_rows) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
     if (t == GGML_TYPE_MXFP4 && w_rows % 128 == 0) mxfp4_load();
-    with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights); });
+    with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows); });
 }
 
 void gather_native(const void* gate, const void* up, size_t gate_bytes, const void* down, size_t d_bytes,

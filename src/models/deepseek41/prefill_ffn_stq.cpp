@@ -44,8 +44,8 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
 
 // Experts with few rows move from the bus to the CPU. For the same experts on the card, row counts and the
 // worker count decide, not timings.
-void PrefillFfnImpl::plan_share_stq(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by,
-                                    std::vector<uint8_t>& taken, Share& s) {
+bool PrefillFfnImpl::plan_share_stq(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by,
+                                    std::vector<uint8_t>& taken, Share& s, std::string& err) {
     const PromptHost& host = m_.prompt_host();
     const int tl = il - tier_lo_;
     std::vector<int> cand;
@@ -67,24 +67,22 @@ void PrefillFfnImpl::plan_share_stq(int il, int T, const float* x, const std::ve
     std::vector<int> counts;
     for (int e : cand) counts.push_back((int) by[(size_t) e].size());
     cand.resize(prefillp::stq_cpu_take(counts, off_card, tier_->pool()->workers(), kernels::cpu::MAXT, host.share_rows));
-    if (cand.empty()) return;
-    std::vector<int32_t> tok_row((size_t) T, -1), part;
+    if (cand.empty()) return true;
+    if (!wait_cpu_rows(err)) return false;   // the last layer's outputs leave hrows first
+    std::vector<int32_t> tok_row((size_t) T, -1);
     for (int e : cand) {
-        const auto& rows = by[(size_t) e];
-        const uint8_t* blob = tier_->locate(tl, e).pinned;
-        for (size_t r = 0; r < rows.size(); r += kernels::cpu::MAXT) {
-            part.assign(rows.begin() + (ptrdiff_t) r, rows.begin() + (ptrdiff_t) std::min(rows.size(), r + kernels::cpu::MAXT));
-            s.cpu.add(g_, host, blob, part, tok_row);
-            s.cpu.jobs.back().fmt = &tier_->fmt(tl, e);
-        }
+        size_t j = s.cpu.jobs.size();
+        s.cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+        for (; j < s.cpu.jobs.size(); ++j) s.cpu.jobs[j].fmt = &tier_->fmt(tl, e);
         taken[(size_t) e] = 1;
     }
     // the thread waits for the inputs, so the card's copies queue at once; `x` stays as it is until the layer's sum
     s.cpu_thread = std::thread([this, first, x, &s, &host] {
         core::OnDevice here(device_);
-        s.cpu_ok = host.read_cpu_inputs(x, (size_t) g_.n_embd, s.cpu.act_tokens, ids_st_, (float*) host.act);
-        if (s.cpu_ok) tier_->pool()->run_split_multi_native(*first, s.cpu.jobs.data(), (int) s.cpu.jobs.size());
+        s.cpu_err = !host.read_cpu_inputs(x, (size_t) g_.n_embd, s.cpu.act_tokens, ids_st_, (float*) host.act);
+        if (!s.cpu_err) tier_->pool()->run_split_multi_native(*first, s.cpu.jobs.data(), (int) s.cpu.jobs.size());
     });
+    return true;
 }
 
 // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
@@ -121,7 +119,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     Share share;
     std::vector<uint8_t> taken((size_t) NE, 0);   // the CPU's experts
     const bool cpu_share = !sp && m_.cpu_share() && (int64_t) T * K < prefillp::kAheadPairs;
-    if (cpu_share) plan_share_stq(il, T, x, by, taken, share);
+    if (cpu_share && !plan_share_stq(il, T, x, by, taken, share, err)) return false;
     struct ActiveExp {
         int e = 0;
         int64_t pos = 0;
@@ -334,6 +332,19 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         if (!disk.empty() && !stq_reads_.is_open() && !stq_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err))
             return false;
     }
+    struct PromptFill {
+        core::ExpertTier* tier;
+        cudaStream_t stream;
+        ~PromptFill() { if (tier) tier->finish_retained(stream, false); }
+    } fill{nullptr, copy_};
+    std::vector<uint8_t*> retained;
+    if (file_stride_ && tier_ && m_.cards() == 1 && m_.sessions() == 1) {
+        std::vector<int> counts(NE);
+        for (int e = 0; e < NE; ++e) counts[e] = (int) by[e].size();
+        fill.tier = tier_;
+        const auto& host = m_.prompt_host();
+        retained = tier_->retain_prompt(tl, counts, host.ring, host.slot * (size_t) host.ring_pieces, m_.batch_rows() * K);
+    }
     size_t issued = 0, ready = 0, consumed = 0;
     std::vector<core::FileReads::Blob> reads;
     auto issue = [&]() {
@@ -430,11 +441,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 dn_off[(size_t) g] = (uint32_t) ae.L.down_off;
             }
             gstart[(size_t) ng] = row_cur;
-            kernels::Exl3RateBucket gu_b[32], d_b[32];
+            constexpr int kMaxRateBuckets = kernels::cpu::kExl3MaxRateBuckets;
+            kernels::Exl3RateBucket gu_b[kMaxRateBuckets], d_b[kMaxRateBuckets];
             int n_gu = 0, n_d = 0, gpos = 0, dpos = 0;
             for (int g0 = 0; g0 < ng; ++g0) {
                 if (!gdone[(size_t) g0]) {
-                    if (n_gu >= 32) {
+                    if (n_gu >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ gate/up rates in prefill batch";
                         return false;
                     }
@@ -448,7 +460,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     gu_b[n_gu++] = {t, off, gpos - off, res_small[b0 + (size_t) g0].L.up_off};
                 }
                 if (!ddone[(size_t) g0]) {
-                    if (n_d >= 32) {
+                    if (n_d >= kMaxRateBuckets) {
                         err = "deepseek41: too many distinct STQ down rates in prefill batch";
                         return false;
                     }
@@ -505,6 +517,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         if (src.dev) {
             blob_dev = src.dev;
         } else {
+            if (!retained.empty() && retained[e] && !ae.file_blob) {
+                err = "deepseek41: retained expert has no file input";
+                return false;
+            }
             Stage& B = stage_[stq_stage_seq_++ % (all_stq_ ? prefillp::kStqStages : 2)];
             staged = &B;
             cudaStreamWaitEvent(copy_, B.done, 0);
@@ -525,7 +541,9 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                     ready = issued;
                     if (!issue()) return false;
                 }
-                cudaError_t rc = cudaMemcpyAsync(B.blobs, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                auto* destination = !retained.empty() && retained[e] ? retained[e] : B.blobs;
+                cudaError_t rc = cudaMemcpyAsync(destination, ae.file_blob, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
+                blob_dev = destination;
                 if (ae.early) {
                     if (--early == 0) for (size_t b = 0; b < reserved && rc == cudaSuccess; ++b)
                         if (file_free_[b]) rc = cudaEventRecord(file_free_[b], copy_);
@@ -546,7 +564,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 cudaMemcpyAsync(B.blobs, B.host, (size_t) ebytes, cudaMemcpyHostToDevice, copy_);
             }
             cudaEventRecord(B.copied, copy_);
-            blob_dev = B.blobs;
+            if (!blob_dev) blob_dev = B.blobs;
         }
         // Small-row fast path: run fused exl3_expert_grouped directly on the compressed PAIR1 blob
         // instead of writing and re-reading 70.8 MiB of FP16 weights for a handful of tokens.
@@ -602,6 +620,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         // the peer's rows must land before the weighted sum reads them
         if (!sp->join(st, err)) return false;
         pj.disarm();
+    }
+    if (fill.tier) {
+        const bool ok = tier_->finish_retained(copy_, true);
+        fill.tier = nullptr;
+        if (!ok) { err = "deepseek41: prompt expert transfer failed"; return false; }
     }
     cudaEventRecord(h_done_[buf], st);
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {

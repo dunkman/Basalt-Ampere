@@ -11,17 +11,17 @@ A code change: delete "Community benchmark row" and fill the rest.
 
 <!-- Only for a run submission. The bench writes the file; do not edit its numbers by hand. -->
 
-- [ ] This PR holds only `docs/community/runs/<slug>/<id>.json`, with no code or doc change
+- [ ] This PR holds only `docs/ampere-community/runs/<slug>/<id>.json`, with no code or doc change
 
 - Model and pack:
 - `--submitter` name, as it will appear (one name, no spaces, at most 40 characters):
 - Command, with `CUDA_VISIBLE_DEVICES` if you set it:
 - File added or updated:
-- `python3 tools/check_benchmarks.py --fix docs/community` result:
+- `python3 tools/check_benchmarks.py --fix docs/ampere-community` result:
 - GPU power limit in watts, per card, as the row records it:
 - This setup already has a run in the folder, so this file replaces it: yes / no
 
-The `community` workflow validates the folder and `community review` merges a row that passes it. No parity, microbench or quality section applies to a row.
+The `ampere-benchmarks` workflow validates the folder and updates the [live Ampere dashboard](https://dunkman.github.io/Basalt-Ampere/bench/) after merge. Do **not** submit Ampere runs under `docs/community/runs/` (that folder tracks upstream). No parity, microbench or quality section applies to a benchmark row.
 
 ## What this changes
 
@@ -73,7 +73,7 @@ Fill the rows the change needs. For the rest write "n/a" and why.
 
 ## Checklist
 
-- [ ] Commits are `area: what it does`, and each one builds. The branch is rebased on main, so the diff shows only this change.
+- [ ] Commits are `area: what it does`, and each one builds. The branch is rebased on `ampere-sm86`, so the diff shows only this change.
 - [ ] No new flag, or a default that replaces the old path after a measured run on the hardware where it is picked.
 - [ ] Shared code stays model-agnostic, and other models keep their output and speed.
 - [ ] Docs updated where the change alters behaviour or numbers.

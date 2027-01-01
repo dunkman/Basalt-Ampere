@@ -9,6 +9,7 @@
 // is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
+#include "basalt/kernels/e4m3.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -272,10 +273,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const uint2 w2 = *reinterpret_cast<const uint2*>(raw + r * HD + 8 * c);
             uint4 out;
             if constexpr (KF == (int) KvType::F8) {
-                const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
-                const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
-                const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
-                const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+                const __half2 a0 = kernels::e4m3x2_f16x2(w2.x);
+                const __half2 a1 = kernels::e4m3x2_f16x2(w2.x >> 16);
+                const __half2 a2 = kernels::e4m3x2_f16x2(w2.y);
+                const __half2 a3 = kernels::e4m3x2_f16x2(w2.y >> 16);
                 out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                                  *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
             } else {
@@ -306,7 +307,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const uint32_t c1 = (raw[r1 * C::kRowF + (d1 >> 1)] >> ((d1 & 1) * 4)) & 15u;
             const unsigned s0 = raw[r0 * C::kRowF + HD / 2 + d0 / kKvGroup4];
             const unsigned s1 = raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4];
-            const __half2 sc_h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (s0 | (s1 << 8)), __NV_E4M3));
+            const __half2 sc_h2 = kernels::e4m3x2_f16x2(s0 | (s1 << 8));
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
             const unsigned sc2 = *reinterpret_cast<const unsigned*>(&sc_h2);
             unsigned out;
@@ -332,7 +333,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         } else {
             const unsigned u0 = raw[r0 * C::kRowF + d0], u1 = raw[r1 * C::kRowF + d1];
             if constexpr (KF == (int) KvType::F8) {
-                const __half2 h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u0 | (u1 << 8)), __NV_E4M3));
+                const __half2 h2 = kernels::e4m3x2_f16x2(u0 | (u1 << 8));
                 return *reinterpret_cast<const unsigned*>(&h2);
             } else {
                 const __half* sc = reinterpret_cast<const __half*>(raw + C::kRawCodesF);

@@ -77,4 +77,58 @@ __device__ __forceinline__ uint4 fp4x8_to_h8(uint32_t codes, __half2 scale) {
     return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
+// ---- t4: table-free PRMT/shift decoders, bit-exact vs the paths above on every value the writers can store --------
+//
+// E4M3 -> FP16 by shifting the code's bits into the wider format (as kernels/e4m3.cuh does, but two codes per word
+// with one PRMT and two LOP3s): the half bits of value * 2^-8 are ((c & 0x80) << 8) | ((c & 0x7F) << 7), so the 2^8
+// rides along into the scale (HMUL2 by 2^(sb-119) instead of 2^(sb-127)). Bit-identical to __nv_cvt_fp8x2_to_halfraw2
+// + HMUL2 for every code but the NaN pair (0x7F/0xFF, which E4M3 writers clamp away with SATFINITE) and for every
+// UE8M0 scale byte but [95,102] and [135,142], where the old path flushes the scale to zero or overflows it to inf
+// before the multiply; put_fp8's scale is 2^ceil(log2(max(amax,1e-4)/448)), so its byte is >= 105 and >= 135 needs
+// amax > 57344.
+// E2M1 -> FP16 by PRMT byte tables: the eight magnitudes 0,.5,1,1.5,2,3,4,6 are 0x0000,0x3800,0x3C00,0x3E00,
+// 0x4000,0x4200,0x4400,0x4600, whose low bytes are all zero, so one PRMT picks the high byte per nibble, the code's
+// sign XORs into it, and the half is the byte pair (high, 0). Exact for all 16 codes including -0, times the E4M3
+// scale exact too (at most 6 significant bits, between 2^-10 and 2688).
+
+__device__ __forceinline__ uint32_t hmul2u(uint32_t a, __half2 b) {
+    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// two E4M3 codes (bytes 0,1 of w under sel 0x4140, bytes 2,3 under 0x4342) -> the half2 of value * 2^-8
+__device__ __forceinline__ uint32_t e4m3x2_raw(uint32_t w, uint32_t sel) {
+    const uint32_t t = __byte_perm(w, 0u, sel);   // one code in each half's low byte
+    return (((t << 1) & 0x01000100u) | (t & 0x007F007Fu)) << 7;
+}
+
+// 16 E4M3 codes as a uint4 with the row's UE8M0 scale byte -> 16 halves; pass 2^(sb-119) (the 2^8 folded in).
+__device__ __forceinline__ uint4 e4m3x16_to_h16(uint4 w, __half2 s8) {
+    return make_uint4(hmul2u(e4m3x2_raw(w.x, 0x4140u), s8), hmul2u(e4m3x2_raw(w.x, 0x4342u), s8),
+                      hmul2u(e4m3x2_raw(w.y, 0x4140u), s8), hmul2u(e4m3x2_raw(w.y, 0x4342u), s8));
+}
+__device__ __forceinline__ uint4 e4m3x16_to_h16_b(uint4 w, __half2 s8) {   // the uint4's second half
+    return make_uint4(hmul2u(e4m3x2_raw(w.z, 0x4140u), s8), hmul2u(e4m3x2_raw(w.z, 0x4342u), s8),
+                      hmul2u(e4m3x2_raw(w.w, 0x4140u), s8), hmul2u(e4m3x2_raw(w.w, 0x4342u), s8));
+}
+
+// the two E4M3 scale bytes of an FP4 row word as the FP16 pair {s_lo, s_hi} (exact but the NaN codes, see above)
+__device__ __forceinline__ __half2 e4m3x2_scale(uint32_t sc16) {
+    const uint32_t raw = e4m3x2_raw(sc16, 0x4140u);
+    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&raw), __float2half2_rn(256.0f));
+    return h;
+}
+
+// 8 E2M1 codes in the 8 nibbles of codes -> 4 half2 words of value * scale, 20 instructions.
+__device__ __forceinline__ uint4 e2m1x8_to_h8(uint32_t codes, __half2 scale) {
+    const uint32_t TH_L = 0x3E3C3800u, TH_H = 0x46444240u;   // high bytes of the eight magnitudes
+    const uint32_t hi = codes >> 16;                          // codes 4..7 in nibbles 0..3
+    const uint32_t s0 = __byte_perm(0x80808080u, 0u, ((~(codes >> 3)) & 0x1111u) << 2);   // 0x80 per negative code
+    const uint32_t s1 = __byte_perm(0x80808080u, 0u, ((~(hi >> 3)) & 0x1111u) << 2);
+    const uint32_t h0 = __byte_perm(TH_L, TH_H, codes) ^ s0;
+    const uint32_t h1 = __byte_perm(TH_L, TH_H, hi) ^ s1;
+    return make_uint4(hmul2u(__byte_perm(h0, 0u, 0x1504u), scale), hmul2u(__byte_perm(h0, 0u, 0x3726u), scale),
+                      hmul2u(__byte_perm(h1, 0u, 0x1504u), scale), hmul2u(__byte_perm(h1, 0u, 0x3726u), scale));
+}
+
 }  // namespace basalt::models::deepseek41::mqa_tc

@@ -1,10 +1,11 @@
-"""Tests for legacy_pack.py: hc_fp8 -> hc8, dense_i8/head_i8 -> gguf_extra Q8_0, dflash2 tensors -> dflash2/data,
+"""Tests for legacy_pack.py: hc_fp8 -> hc8, dense_i8/head_i8 -> gguf_extra Q8_0, DFlash 2 preservation,
 the indexes left alone, and the way back, on a synthetic mini qwen4exp pack.
 
     python3 -m unittest discover -s tools/convert -p 'test_legacy_pack.py'"""
 import hashlib
 import json
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -50,7 +51,7 @@ def fp8_encode(w):
     return codes, scale_bf16
 
 
-def make_pack(dirpath: Path, seed: int = 0) -> Path:
+def make_pack(dirpath: Path, seed: int = 0, scale_type="fp32"):
     rng = np.random.default_rng(seed)
     path = dirpath / "mini.basalt"
     w = ModelWriter(str(path))
@@ -126,7 +127,7 @@ def make_pack(dirpath: Path, seed: int = 0) -> Path:
     mtp_add("fc_embedding.weight", rnd(LR, DIM))
     mtext = "\n".join(mindex) + "\n"
 
-    # dense_i8: two projections with per-row int8 + fp32 scales
+    # dense_i8: two projections with per-row int8 and their recorded scale type
     di8_blob = bytearray()
     di8_tensors = {}
     di8_mats = {}
@@ -139,7 +140,8 @@ def make_pack(dirpath: Path, seed: int = 0) -> Path:
         soff = len(di8_blob)
         di8_blob.extend(np.zeros((-soff) % 256, np.uint8).tobytes())
         soff = len(di8_blob)
-        di8_blob.extend(scale.astype("<f4").tobytes())
+        scale = scale.astype("<f2" if scale_type == "fp16" else "<f4")
+        di8_blob.extend(scale.tobytes())
         di8_blob.extend(np.zeros((-len(di8_blob)) % 256, np.uint8).tobytes())
         di8_tensors[nm] = {"offset": coff, "in": i, "out": o, "scales_offset": soff, "scales_zero": 0}
         di8_mats[nm] = (codes, scale)
@@ -192,7 +194,7 @@ def make_pack(dirpath: Path, seed: int = 0) -> Path:
         "tensors": {},
         "hc_fp8": {"section": "hc_fp8", "bytes": len(blob), "align": 256, "scale": "bf16",
                     "codes": "E4M3FN [rows][cols] row-major", "scales": "BF16 [rows]", "tensors": fp8_tensors},
-        "dense_i8": {"section": "dense_i8", "bytes": len(di8_blob), "tensors": di8_tensors},
+        "dense_i8": {"section": "dense_i8", "bytes": len(di8_blob), "scale": scale_type, "tensors": di8_tensors},
         "head_i8": {"section": "head_i8", "bytes": len(hblob), "in": EMBD, "out": 16, "align": 256,
                     "scales_offset": hsoff, "scale": "fp32"},
         "dflash2": {"section": "dflash2", "format": "tensors", "layers": 2, "block": 8,
@@ -249,10 +251,12 @@ class TestLegacyPack(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in files], before)
 
     def test_full_adaptation(self):
+        src = ModelFile(str(self.pack))
+        df = json.loads(src.read("meta"))["dflash2"]
         self.adapt()
         m = ModelFile(str(self.pack))
         meta = json.loads(m.read("meta"))
-        for sec in ("hc8", "gguf_extra", "dflash2/data", "dense.index", "mtp/dense.index"):
+        for sec in ("hc8", "gguf_extra", "dflash2", "dense.index", "mtp/dense.index"):
             self.assertTrue(m.verify(sec), sec)
         # hc8 covers every required matrix
         table = H.read_table(m.read("hc8"))
@@ -269,11 +273,67 @@ class TestLegacyPack(unittest.TestCase):
             self.assertEqual(t["type_id"], 8)
             self.assertEqual(t["section"], "gguf_extra")
         self.assertEqual(meta["tensors"]["output.weight"]["section"], "gguf_extra")
-        # dflash2 fork schema
-        self.assertEqual(meta["dflash2"]["section"], "dflash2/data")
-        self.assertEqual(meta["dflash2"]["target_layer_ids"], [1, 3])
-        self.assertIn("fc.0.weight", meta["dflash2"]["tensors"])
-        self.assertIn("blk.0.attn_q.weight", meta["dflash2"]["tensors"])
+        self.assertEqual(meta["dflash2"], df)
+        self.assertEqual(m.sections["dflash2"], src.sections["dflash2"])
+        self.assertNotIn("dflash2/data", m.names())
+
+    def test_cli_legacy_pack_and_rollback(self):
+        cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--into", str(self.pack)]
+        for version in (2, 3):
+            undo = self.dir / f"undo-{version}"
+            with self.pack.open("r+b") as f:
+                f.seek(8)
+                f.write(struct.pack("<I", version))
+            before = self.pack.read_bytes()
+            for option in ("--legacy-pack", "--roll-back"):
+                result = subprocess.run([*cmd, option, "--undo-dir", str(undo)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                m = ModelFile(str(self.pack))
+                self.assertEqual(m.version, version)
+                if option == "--legacy-pack":
+                    self.assertIn("hc8", m.names())
+                    self.assertIn("gguf_extra", m.names())
+            self.assertEqual(self.pack.read_bytes(), before)
+
+    def test_cli_refuses_mixed_operations_before_writing(self):
+        before = self.pack.read_bytes()
+        cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--legacy-pack", "--into", str(self.pack)]
+        for args in ([], ["--undo-dir", str(self.undo), "--roll-back"], ["--undo-dir", str(self.undo), "--dry-run"]):
+            result = subprocess.run([*cmd, *args], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("--legacy-pack takes only", result.stderr)
+        self.assertFalse(self.undo.exists())
+        self.assertEqual(self.pack.read_bytes(), before)
+
+    def test_projection_values_follow_scale_type(self):
+        for dtype in ("fp16", "fp32"):
+            self.pack, mats = make_pack(self.dir, scale_type=dtype)
+            self.undo = self.dir / dtype
+            self.adapt()
+            m = ModelFile(str(self.pack))
+            tensors = json.loads(m.read("meta"))["tensors"]
+            data = m.read("gguf_extra")
+            for name, (codes, scale) in mats["di8"].items():
+                t = tensors[name]
+                expected = LP.S.q8_0(codes.astype(np.float32) * scale.astype(np.float32)[:, None])
+                self.assertEqual(data[t["offset"]:t["offset"] + t["bytes"]], expected, name)
+
+    def adapt_three_steps(self):
+        """Include the extra step saved in a three-section undo directory."""
+        self.adapt()
+        m = ModelFile(str(self.pack))
+        meta = json.loads(m.read("meta"))
+        meta["dflash2"] = {"section": "dflash2/data", "target_layer_ids": [1, 3]}
+        LP._append(self.pack, "dflash2/data", b"alternate drafter", json.dumps(meta).encode(), self.undo)
+
+    def test_rejects_obsolete_drafter_before_writing(self):
+        self.adapt_three_steps()
+        before = self.pack.read_bytes()
+        self.undo = self.dir / "second"
+        with self.assertRaisesRegex(AssertionError, "DFlash 2"):
+            self.adapt()
+        self.assertFalse(self.undo.exists())
+        self.assertEqual(self.pack.read_bytes(), before)
 
     def test_every_index_row_lies_inside_its_section(self):
         m = ModelFile(str(self.pack))
@@ -304,7 +364,7 @@ class TestLegacyPack(unittest.TestCase):
 
     def test_roll_back_goes_on_after_an_interrupted_one(self):
         before = self.pack.read_bytes()
-        self.adapt()
+        self.adapt_three_steps()
         undo_append(str(self.pack), str(self.undo / "dflash2"))
         undo_append(str(self.pack), str(self.undo / "gguf_extra"))
         self.roll_back()
@@ -312,7 +372,7 @@ class TestLegacyPack(unittest.TestCase):
 
     def test_roll_back_after_a_step_that_never_reached_the_pack(self):
         before = self.pack.read_bytes()
-        self.adapt()
+        self.adapt_three_steps()
         undo_append(str(self.pack), str(self.undo / "dflash2"))
         (self.undo / "dflash2" / "header.bin").write_bytes(b"")   # the disk was full
         (self.undo / "dflash2" / "meta.bin").unlink()
@@ -368,7 +428,7 @@ class TestLegacyPack(unittest.TestCase):
             self.roll_back()
 
     def test_roll_back_with_a_damaged_undo_directory_changes_nothing(self):
-        self.adapt()
+        self.adapt_three_steps()
         self.damage()
         before = self.pack.read_bytes()
         for sub in ("hc8", "gguf_extra", "dflash2"):
@@ -422,7 +482,7 @@ class TestLegacyPack(unittest.TestCase):
         self.assertEqual(self.pack.read_bytes(), before)
 
     def test_roll_back_leaves_a_later_last_section_alone(self):
-        self.adapt()
+        self.adapt_three_steps()
         undo_append(str(self.pack), str(self.undo / "dflash2"))
         src = self.dir / "s.bin"
         src.write_bytes(b"x" * 100)
@@ -433,7 +493,7 @@ class TestLegacyPack(unittest.TestCase):
         self.assertEqual(self.pack.read_bytes(), before)
 
     def test_roll_back_leaves_a_later_meta_alone(self):
-        self.adapt()
+        self.adapt_three_steps()
         data = self.dir / "data.bin"
         data.write_bytes(ModelFile(str(self.pack)).read("dflash2/data"))
         undo_append(str(self.pack), str(self.undo / "dflash2"))
@@ -454,7 +514,7 @@ class TestLegacyPack(unittest.TestCase):
         self.assertEqual(self.pack.read_bytes(), before)
 
     def test_roll_back_with_a_hash_file_missing_or_damaged_changes_nothing(self):
-        self.adapt()
+        self.adapt_three_steps()
         before = self.pack.read_bytes()
 
         def refused(what):
@@ -541,7 +601,7 @@ class TestLegacyPack(unittest.TestCase):
     def test_idempotent_second_run(self):
         self.adapt()
         size1 = self.pack.stat().st_size
-        # second run: hc8/gguf_extra/dflash2 already present -> no-op appends; must not die
+        # second run: hc8/gguf_extra already present -> no-op appends; must not die
         self.undo = self.dir / "undo2"
         self.adapt()
         m = ModelFile(str(self.pack))

@@ -1,19 +1,20 @@
 name: Benchmark Report
-description: Share Basalt-Ada performance measurements and observations on your hardware
+description: Share Basalt-Ampere performance measurements and observations on your hardware
 title: "[Benchmark] "
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for sharing your results! A single run is welcome. Use **Bug Report** for a slowdown,
-        crash or incorrect output that needs investigation. Remove API keys, private prompts and other
-        sensitive information from commands and logs.
+        Thanks for sharing your results! For standardized dashboard entries, you can also run
+        `basalt-bench --community --model PACK --submitter NAME --community-dir docs/ampere-community`
+        and open a PR with the generated JSON under `docs/ampere-community/runs/`.
+        Use **Bug Report** for a slowdown, crash or incorrect output that needs investigation. Remove API keys, private prompts and other sensitive information from commands and logs.
 
   - type: input
     id: revision
     attributes:
-      label: Basalt-Ada release or commit
-      placeholder: v0.8.0-ada.1
+      label: Basalt-Ampere release or commit
+      placeholder: v0.12.0-ampere.2
     validations:
       required: true
 

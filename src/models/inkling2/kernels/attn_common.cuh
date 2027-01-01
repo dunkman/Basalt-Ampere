@@ -5,17 +5,17 @@
 
 #include "attn_mma.cuh"
 
+#include "basalt/kernels/e4m3.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -41,7 +41,7 @@ struct Q81 {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -160,7 +160,7 @@ __device__ __forceinline__ uint4 decode8_nvfp4_h2(uint32_t codes, unsigned sc_h2
     return make_uint4(r[0], r[1], r[2], r[3]);
 }
 __device__ __forceinline__ void nvfp4_sc2_h2(uint32_t sc2, unsigned& s0_h2, unsigned& s1_h2) {
-    const __half2_raw sh = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (sc2 & 0xFFFFu), __NV_E4M3);
+    const __half2 sh = kernels::e4m3x2_f16x2(sc2);
     const unsigned sh_u = *reinterpret_cast<const unsigned*>(&sh);
     s0_h2 = __byte_perm(sh_u, sh_u, 0x1010u);
     s1_h2 = __byte_perm(sh_u, sh_u, 0x3232u);
@@ -200,13 +200,13 @@ __device__ __forceinline__ void ldsm_x2_t(unsigned& r0, unsigned& r1, const void
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1},[%2];" : "=r"(r0), "=r"(r1) : "r"(a));
 }
 
-// Convert 8 E4M3 bytes (packed in uint2) to 8 fp16 values (uint4) via hardware cvt.rn.f16x2.e4m3x2.
+// Convert 8 E4M3 bytes (packed in uint2) to 8 fp16 values (uint4) (e4m3x2_f16x2).
 __device__ __forceinline__ uint4 fp8x8_to_f16x8(uint2 u) {
-    __half2_raw h[4];
-    h[0] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.x & 0xFFFFu), __NV_E4M3);
-    h[1] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.x >> 16), __NV_E4M3);
-    h[2] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.y & 0xFFFFu), __NV_E4M3);
-    h[3] = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u.y >> 16), __NV_E4M3);
+    __half2 h[4];
+    h[0] = kernels::e4m3x2_f16x2(u.x);
+    h[1] = kernels::e4m3x2_f16x2(u.x >> 16);
+    h[2] = kernels::e4m3x2_f16x2(u.y);
+    h[3] = kernels::e4m3x2_f16x2(u.y >> 16);
     return *reinterpret_cast<const uint4*>(h);
 }
 

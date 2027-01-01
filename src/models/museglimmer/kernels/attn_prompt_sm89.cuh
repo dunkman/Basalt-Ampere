@@ -57,10 +57,10 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                     out = kv4_decode8(*reinterpret_cast<const uint32_t*>(codes + 4 * c), scales[h * (HD / kKvGroup4) + c / 2]);
                 } else if constexpr (KF == (int) KvType::F8) {
                     const uint2 w2 = *reinterpret_cast<const uint2*>(crow + (int64_t) h * HD + 8 * c);
-                    const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
-                    const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
-                    const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
-                    const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+                    const __half2 a0 = kernels::e4m3x2_f16x2(w2.x);
+                    const __half2 a1 = kernels::e4m3x2_f16x2(w2.x >> 16);
+                    const __half2 a2 = kernels::e4m3x2_f16x2(w2.y);
+                    const __half2 a3 = kernels::e4m3x2_f16x2(w2.y >> 16);
                     out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                                      *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
                 } else {   // int8: code times group scale, rounded to fp16 once like the sm_90 path
