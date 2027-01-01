@@ -52,6 +52,16 @@ python -m unittest discover -s serve/tests -t .         # server tests
 - Editing `docs/community/runs/**` requires `python3 tools/check_benchmarks.py --fix docs/community` (those files are pinned LF by `.gitattributes`).
 - `.github/workflows/` holds only `release.yml` (linux-x64 + windows-x64 `sm_86` archives from a tag): no PR build or test workflow, so local build + `ctest -L cpu` is the whole gate.
 
+## Upstream syncs
+
+A merge that takes upstream's side of a file both sides changed drops the fork's change with no conflict and no failing test. Upstream measures on cards with twice the memory, so a cost that only a nearly full `sm_86` card pays goes unseen there. Before a sync branch merges into `ampere-sm86`:
+
+- **Audit the merge.** `python3 tools/sync_audit.py <fork tip before the sync> <upstream revision> <sync branch>` lists every code file where lines the fork had added are gone (`--show PATH` prints them). Read each listed file and answer it in the sync PR: upstream carries the change, the change is restored, or it is dropped on purpose and why. An unanswered file blocks the merge.
+- **Bench the previous release against the sync branch** on an `sm_86` card, ABBA in one session: decode, and a 16K prompt read on a pack that leaves the card room and on one that nearly fills it. A drop beyond the run-to-run spread is an odd number: report it with its cause before the merge, not after the release.
+- **Run the tests locally**, `ctest --test-dir build` on the card and `-L cpu`: no PR workflow builds.
+- **Pin what the fork adds.** A fork-only change of behaviour lands with a test that fails, or no longer compiles, once the change is gone. The audit shows a lost line; only a test shows a lost behaviour.
+- **Offer upstream what is not Ampere-specific.** Once upstream carries a fix, a sync cannot lose it.
+
 ## Rules
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) in full, along with these agent-specific rules.
