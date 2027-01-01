@@ -1,5 +1,6 @@
 """Tests for sync_audit on a small repository: a merge that takes upstream's side of a file both sides changed lists
-the file and its lost lines, and a file whose fork lines survive is not listed."""
+the file and its lost lines, a file whose fork lines survive is not listed, a file upstream renamed is listed under
+its old path, git's colour and path quoting do not change the list, and a wrong revision is an error."""
 import os
 import subprocess
 import sys
@@ -22,21 +23,34 @@ class SyncAudit(unittest.TestCase):
         self.write("src/lost.cpp", "int a = 1;\nint b = 2;\n")
         self.write("src/kept.cpp", "int c = 3;\nint d = 4;\n")
         self.write("docs/note.md", "one\n")
+        self.write("src/moved.cpp", "".join("int m%d = %d;\n" % (i, i) for i in range(40)))
+        self.write("src/café.cpp", "int e = 5;\n")
+        self.write("tools/README.md", "a page\n")
         self.commit("base")
         self.git("checkout", "-q", "-b", "fork")
         self.write("src/lost.cpp", "int a = 1;\n" + FORK_LINE + "\nint b = 2;\n")
         self.write("src/kept.cpp", "int c = 3;\n" + KEPT_LINE + "\nint d = 4;\n")
         self.write("docs/note.md", "one\na fork line that is long enough to count\n")
+        self.write("src/moved.cpp", "".join("int m%d = %d;\n" % (i, i) for i in range(40)) + FORK_LINE + "\n")
+        self.write("src/café.cpp", "int e = 5;\n" + FORK_LINE + "\n")
+        self.write("tools/README.md", "a page\na fork line that is long enough to count\n")
         self.commit("fork work")
         self.git("checkout", "-q", "upstream")
         self.write("src/lost.cpp", "int a = 10;\nint b = 20;\nint rewritten_by_upstream = a + b;\n")
         self.write("src/kept.cpp", "int c = 3;\nint d = 4;\nint appended_by_upstream = c + d;\n")
         self.write("docs/note.md", "two\n")
+        self.git("mv", "src/moved.cpp", "src/renamed.cpp")
+        self.write("src/renamed.cpp", "".join("int m%d = %d;\n" % (i, i) for i in range(40)) + "int upstream_tail = 1;\n")
+        self.write("src/café.cpp", "int e = 50;\n")
+        self.write("tools/README.md", "another page\n")
         self.commit("upstream work")
         # the sync: upstream's side of the rewritten file, both sides of the other
         self.git("checkout", "-q", "-b", "sync", "fork")
         self.git("merge", "-q", "--no-commit", "-X", "theirs", "upstream", check=False)
-        self.git("checkout", "upstream", "--", "src/lost.cpp", "docs/note.md")
+        self.git("checkout", "upstream", "--", "src/lost.cpp", "docs/note.md", "src/café.cpp", "tools/README.md",
+                 "src/renamed.cpp")
+        if (self.repo / "src/moved.cpp").exists():
+            self.git("rm", "-q", "-f", "src/moved.cpp")
         self.write("src/kept.cpp", "int c = 3;\n" + KEPT_LINE + "\nint d = 4;\nint appended_by_upstream = c + d;\n")
         self.commit("sync")
 
@@ -55,23 +69,44 @@ class SyncAudit(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-q", "-m", message)
 
-    def audit(self, *args):
-        run = subprocess.run([sys.executable, str(TOOL), "fork", "upstream", "sync", *args], cwd=self.repo, env=self.env,
-                             capture_output=True, text=True)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        return run.stdout
+    def audit(self, *args, revs=("fork", "upstream", "sync"), code=0):
+        run = subprocess.run([sys.executable, str(TOOL), *revs, *args], cwd=self.repo, env=self.env,
+                             capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(run.returncode, code, run.stderr)
+        return run.stdout if code == 0 else run.stderr
+
+    def row(self, out, path):
+        rows = [l for l in out.splitlines() if l.endswith(path)]
+        self.assertEqual(len(rows), 1, out)
+        return rows[0].split()[:4]
 
     def test_lists_the_file_that_lost_its_fork_line(self):
         out = self.audit()
-        self.assertIn("2 code files changed on both sides, 1 lost fork lines", out)
-        row = [l for l in out.splitlines() if l.endswith("src/lost.cpp")]
-        self.assertEqual(len(row), 1, out)
-        self.assertEqual(row[0].split()[:4], ["1", "/", "1", "yes"])
+        self.assertIn("4 code files changed on both sides, 3 lost fork lines", out)
+        self.assertEqual(self.row(out, "src/lost.cpp"), ["1", "/", "1", "yes"])
+
+    def test_lists_a_file_upstream_renamed_under_its_old_path(self):
+        self.assertEqual(self.row(self.audit(), "src/moved.cpp"), ["1", "/", "1", "gone"])
+        self.assertEqual(self.audit("--show", "src/moved.cpp").strip(), FORK_LINE)
+
+    def test_a_path_git_would_quote_is_listed(self):
+        self.assertEqual(self.row(self.audit(), "src/café.cpp"), ["1", "/", "1", "yes"])
+
+    def test_forced_colour_does_not_empty_the_list(self):
+        self.env["GIT_CONFIG_COUNT"] = "1"
+        self.env["GIT_CONFIG_KEY_0"] = "color.ui"
+        self.env["GIT_CONFIG_VALUE_0"] = "always"
+        self.assertEqual(self.row(self.audit(), "src/lost.cpp"), ["1", "/", "1", "yes"])
+
+    def test_a_wrong_revision_is_an_error(self):
+        err = self.audit(revs=("fork", "upstream", "no-such-branch"), code=1)
+        self.assertIn("no-such-branch is not a revision", err)
 
     def test_leaves_out_a_kept_line_and_a_document(self):
         out = self.audit()
         self.assertNotIn("src/kept.cpp", out)
         self.assertNotIn("docs/note.md", out)
+        self.assertNotIn("tools/README.md", out)
 
     def test_show_prints_the_lost_lines(self):
         self.assertEqual(self.audit("--show", "src/lost.cpp").strip(), FORK_LINE)
