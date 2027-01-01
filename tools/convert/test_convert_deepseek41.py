@@ -215,16 +215,16 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertIn("IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 or Q4_K", str(cm.exception))
 
     def test_bad_dense_tensor_type_is_refused_by_convert(self):
-        for name, ty, want in (
-            ("blk.0.hc_attn_fn.weight", "Q8_0", "F32"),
-            ("blk.0.attn_compressor_kv.weight", "Q8_0", "BF16"),
+        for name, ty, size, want in (
+            ("blk.0.hc_attn_fn.weight", "Q8_0", 68, "F32"),
+            ("blk.0.attn_compressor_kv.weight", "F32", 256, "BF16 (type 30) or Q8_0 (type 8)"),
         ):
             for dry in (False, True):
                 with self.subTest(name=name, dry_run=dry):
                     g = GGUFWriter()
                     g.add("general.architecture", "deepseek41")
                     g.add_raw("per_layer_token_embd.weight", [256, ROWS], "IQ4_NL", bytes(ROWS * 144))
-                    g.add_raw(name, [32, 2], ty, bytes(68))
+                    g.add_raw(name, [32, 2], ty, bytes(size))
                     p = g.write(self.t / f"bad-{name.replace('.', '_')}-{int(dry)}-00001-of-00001.gguf")
                     out = self.t / f"bad-{name.replace('.', '_')}-{int(dry)}.basalt"
                     with self.assertRaises(SystemExit) as cm:
@@ -476,7 +476,10 @@ class DenseTypeValidationTest(unittest.TestCase):
             "blk.0.hc_attn_fn.weight": self._t(0, "F32"),
             "blk.0.hc_ffn_scale.weight": self._t(0, "F32"),
             "blk.0.attn_compressor_kv.weight": self._t(30, "BF16"),
+            "blk.0.attn_compressor_gate.weight": self._t(8, "Q8_0"),
             "blk.0.indexer.attn_k.weight": self._t(30, "BF16"),
+            "blk.0.indexer.attn_q_b.weight": self._t(8, "Q8_0"),
+            "blk.0.indexer.proj.weight": self._t(8, "Q8_0"),
             "blk.0.ffn_gate_inp.weight": self._t(30, "BF16"),
             "blk.1.ffn_gate_inp.weight": self._t(0, "F32"),
             "blk.0.attn_kv.weight": self._t(8, "Q8_0"),
@@ -491,9 +494,9 @@ class DenseTypeValidationTest(unittest.TestCase):
             ("output_norm.weight", 8, "Q8_0", "F32 (type 0)"),
             ("blk.0.exp_probs_b_vl.bias", 8, "Q8_0", "F32 (type 0)"),
             ("blk.0.ffn_gate_inp.weight", 8, "Q8_0", "F32 (type 0) or BF16 (type 30)"),
-            ("blk.0.attn_compressor_kv.weight", 8, "Q8_0", "BF16 (type 30)"),
-            ("blk.0.indexer.attn_k.weight", 0, "F32", "BF16 (type 30)"),
-            ("blk.0.indexer.proj.weight", 8, "Q8_0", "BF16 (type 30)"),
+            ("blk.0.attn_compressor_kv.weight", 0, "F32", "BF16 (type 30) or Q8_0 (type 8)"),
+            ("blk.0.indexer.attn_k.weight", 0, "F32", "BF16 (type 30) or Q8_0 (type 8)"),
+            ("blk.0.indexer.proj.weight", 12, "Q4_K", "BF16 (type 30) or Q8_0 (type 8)"),
         ):
             with self.assertRaises(ConvertError) as cm:
                 self.arch.check_tensors({name: self._t(tid, tname)})
