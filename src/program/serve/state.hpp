@@ -252,10 +252,12 @@ public:
     virtual void enc_command(const std::string& cmd) = 0;
     virtual void rows_command(const std::string&) {}
     virtual void hidden_command(const std::string&) {}
+    virtual void pos_command(const std::string&) {}
     /// Forgets held conversations whose token ids may refer to overwritten external input rows or positions.
     /// False when a request is running.
     bool forget_held_rows();
     std::vector<bool> rows_written;      ///< external input rows that a held conversation may reference
+    int pos3_written = 0;                ///< cells with explicit 3D M-RoPE coordinates
     virtual int input_row_capacity() { return 0; }   // token ids past n_vocab that a request may name
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;

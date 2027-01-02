@@ -54,7 +54,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int64_t p = r.pos + at;
         const int n = (int) std::min<int64_t>(m_.chunk - p % m_.chunk, r.n_tokens - at);
         pos3.resize((size_t) n * 3);
-        for (int t = 0; t < n; ++t) pos3[(size_t) t * 3] = pos3[(size_t) t * 3 + 1] = pos3[(size_t) t * 3 + 2] = (int32_t) (p + t + st_.rope_delta);
+        for (int t = 0; t < n; ++t) pos3_.fill(p + t, st_.rope_delta, pos3.data() + (size_t) t * 3);
         std::string err;
         if (!forward_chunk(m_, st_, r.tokens + at, nullptr, n, p, pos3.data(), err, r.beside)) return fail(err);
         if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
@@ -160,6 +160,17 @@ Result Session::read_hidden_rows(int64_t pos, int n_rows, float* out) {
     }
     return {};
 }
+
+Result Session::set_pos3(const int32_t* pos3, int n_pos, int at, int32_t next_cursor) {
+    std::string err;
+    if (!pos3_.set(pos3, n_pos, at, next_cursor, m_.o.max_context, err))
+        return fail(m_.o.arch + ": " + err);
+    return {};
+}
+
+void Session::clear_pos3() { pos3_.clear(); }
+void Session::get_pos3_state(int64_t& end, int32_t& next) const { pos3_.get_state(end, next); }
+void Session::restore_pos3_state(int64_t end, int32_t next) { pos3_.restore_state(end, next); }
 
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                                    const model::PrefillCallbacks&) {

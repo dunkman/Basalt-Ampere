@@ -369,6 +369,46 @@ void SessionRuntime::hidden_command(const std::string& cmd) {
     std::fflush(stdout);
 }
 
+// POS CLEAR | POS <at> <count> <next_cursor> <file>: explicit int32 [count][3] M-RoPE coordinates, followed linearly from next_cursor.
+void SessionRuntime::pos_command(const std::string& cmd) {
+    if (solo_busy || batch_on()) {
+        std::printf("POS ERR a request is running\n");
+        std::fflush(stdout);
+        return;
+    }
+    if (cmd == "POS CLEAR") {
+        if (pos3_written > 0 && !forget_held_rows()) {
+            std::printf("POS ERR a request is running\n");
+        } else {
+            session().clear_pos3();
+            pos3_written = 0;
+            std::printf("POS OK 0\n");
+        }
+        std::fflush(stdout);
+        return;
+    }
+    int at = -1, count = 0, next_cursor = 0, name = 0;
+    std::string why;
+    const int64_t cap = o.max_context;
+    if (std::sscanf(cmd.c_str(), "POS %d %d %d %n", &at, &count, &next_cursor, &name) != 3 || name == 0 ||
+        at < 0 || count < 1 || count > cap || at > cap - count) {
+        why = "want POS <at> <count> <next_cursor> <file> inside a context of " + std::to_string(cap) + " positions";
+    } else {
+        std::vector<int32_t> pos((size_t) count * 3);
+        std::FILE* f = std::fopen(cmd.c_str() + name, "rb");
+        const bool whole = f != nullptr && std::fread(pos.data(), sizeof(int32_t), pos.size(), f) == pos.size() && std::fgetc(f) == EOF;
+        if (f != nullptr) std::fclose(f);
+        if (!whole) why = "the file does not hold exactly these positions";
+        else if (disk.enabled()) why = "explicit positions cannot be kept on disk: turn that tier off";
+        else if (at < pos3_written && !forget_held_rows()) why = "a request is running";
+        else if (const basalt::model::Result r = session().set_pos3(pos.data(), count, at, next_cursor); !r.ok()) why = r.message;
+        if (why.empty()) pos3_written = at + count;
+    }
+    if (why.empty()) std::printf("POS OK %d\n", pos3_written);
+    else std::printf("POS ERR %s\n", why.c_str());
+    std::fflush(stdout);
+}
+
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>

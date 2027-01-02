@@ -43,8 +43,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     has_tree_ = false;
     int32_t pos3[kWindow * 3];
     for (int t = 0; t < T; ++t) {
-        const int32_t p = (int32_t) (r.pos + (use_tree ? h_dtree_.depth[t] : t) + st_.rope_delta);
-        pos3[t * 3] = pos3[t * 3 + 1] = pos3[t * 3 + 2] = p;
+        pos3_.fill(r.pos + (use_tree ? h_dtree_.depth[t] : t), st_.rope_delta, pos3 + t * 3);
     }
     std::string err;
     model::DecodeRequest r_draw = r;
@@ -224,8 +223,9 @@ void Session::batch_pack(const model::BatchView& v, std::vector<BatchSeg>& segs,
         segs[(size_t) i] = seg_of(v, i);
         const SessionState& st = *segs[(size_t) i].st;
         for (int t = 0; t < segs[(size_t) i].T; ++t) {
-            const int32_t p = (int32_t) (segs[(size_t) i].pos + (se.batch_use_tree_ ? se.h_dtree_.depth[t] : t) + st.rope_delta);
-            pos3.insert(pos3.end(), {p, p, p});
+            int32_t tp[3];
+            se.pos3_.fill(segs[(size_t) i].pos + (se.batch_use_tree_ ? se.h_dtree_.depth[t] : t), st.rope_delta, tp);
+            pos3.insert(pos3.end(), {tp[0], tp[1], tp[2]});
         }
     }
 }

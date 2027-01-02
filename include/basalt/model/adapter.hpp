@@ -694,6 +694,14 @@ public:
         (void) pos; (void) n_rows; (void) out;
         return {Status::NotImplemented, "this model keeps no hidden rows"};
     }
+    /// Explicit 3D M-RoPE positions for cells at..at+n_pos-1 (`pos3` [n_pos][3]), followed linearly from `next_cursor`.
+    virtual Result set_pos3(const int32_t* pos3, int n_pos, int at, int32_t next_cursor) {
+        (void) pos3; (void) n_pos; (void) at; (void) next_cursor;
+        return {Status::NotImplemented, "this model takes no explicit positions"};
+    }
+    virtual void clear_pos3() {}
+    virtual void get_pos3_state(int64_t& end, int32_t& next) const { end = 0; next = 0; }
+    virtual void restore_pos3_state(int64_t end, int32_t next) { (void) end; (void) next; }
     /// Adjacent complete pictures of one shape within a checkpoint interval. NotImplemented means no session state changed and the
     /// caller may feed the first picture through prefill_embeddings.
     virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {});
