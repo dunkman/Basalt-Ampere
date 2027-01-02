@@ -1,0 +1,47 @@
+{
+  "submitter": "privat",
+  "date": "2027-01-01",
+  "commit": "2b32ce9dc8",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "A30",
+      "vram_gib": 24,
+      "power_w": 165,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 20.0,
+      "sm_mhz": 1440,
+      "mem_mhz": 1215
+    },
+    {
+      "name": "A30",
+      "vram_gib": 24,
+      "power_w": 165,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 22.6,
+      "sm_mhz": 1440,
+      "mem_mhz": 1215
+    }
+  ],
+  "ram_gib": 377,
+  "cpu": "Intel Xeon Gold 6338, 64 cores",
+  "ram_gbps": 212.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 3558.5,
+  "prefill_64k_tps": 6342.7,
+  "decode_tps": 351.0,
+  "decode_conv_tps": 206.8,
+  "decode_struct_tps": 462.4,
+  "decode_prose_tps": 168.8,
+  "accept_conv_pct": 61.3,
+  "accept_struct_pct": 93.5,
+  "accept_prose_pct": 52.3,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8"
+}

@@ -1,0 +1,47 @@
+{
+  "submitter": "privat",
+  "date": "2027-01-01",
+  "commit": "2b32ce9dc8",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "A30",
+      "vram_gib": 24,
+      "power_w": 165,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 20.3,
+      "sm_mhz": 1440,
+      "mem_mhz": 1215
+    },
+    {
+      "name": "A30",
+      "vram_gib": 24,
+      "power_w": 165,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 23.2,
+      "sm_mhz": 1440,
+      "mem_mhz": 1215
+    }
+  ],
+  "ram_gib": 377,
+  "cpu": "Intel Xeon Gold 6338, 64 cores",
+  "ram_gbps": 212.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 1383.9,
+  "prefill_64k_tps": 3177.2,
+  "decode_tps": 102.4,
+  "decode_conv_tps": 46.4,
+  "decode_struct_tps": 160.8,
+  "decode_prose_tps": 44.0,
+  "accept_conv_pct": 74.2,
+  "accept_struct_pct": 98.2,
+  "accept_prose_pct": 70.4,
+  "draft_len_conv": 1.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8"
+}
