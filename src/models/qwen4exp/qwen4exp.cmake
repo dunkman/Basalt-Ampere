@@ -188,6 +188,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/expert_mmq.cpp
   src/models/qwen4exp/prefill/expert_fp4.cpp
   src/models/qwen4exp/prefill/expert_mx8.cpp
+  src/models/qwen4exp/prefill/expert_stq.cpp
   src/models/qwen4exp/prefill/expert_fp16.cpp
   src/models/qwen4exp/prefill/peer_experts.cpp
   src/models/qwen4exp/prefill/expert_stream.cpp
@@ -214,4 +215,4 @@ if(BASALT_CUDA_CC EQUAL 86)
   endif()
 endif()
 target_include_directories(model_qwen4exp_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
-target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 cublas_library ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp_prefill PUBLIC model_qwen4exp_engine prefill_mxfp8 prefill_stq cublas_library ${_gpu_runtime_target})
