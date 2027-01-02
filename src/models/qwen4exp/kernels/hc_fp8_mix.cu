@@ -370,7 +370,8 @@ std::uint64_t hc_fp8_mix_scratch_bytes() { return (std::uint64_t) (kSlots * kSlo
 #else
 // sm_86 (Ampere): no FP8 tensor cores and no cvt.rn.f16x2.e4m3x2, so the read runs the BF16 chain this fork carried
 // before the v0.8.0 rebase dropped it: the pack's E4M3 copies decode in software (cuda_fp8.h falls back to exact
-// rounding below sm_89), and the combine, the down product and the up mix run on CUDA cores in BF16/FP32.
+// rounding below sm_89) and the combine runs on CUDA cores. The down and up products run on the FP16 tensor cores with
+// FP32 sums: an E4M3 code is exact in FP16, and one read of the weights serves eight tokens.
 namespace basalt::kernels {
 namespace {
 using Bf = __nv_bfloat16;
@@ -402,9 +403,17 @@ struct Fp8Copy {
     const std::uint16_t* scales;
 };
 
+// The injection of a token sums over its four streams, a block each: the blocks leave their parts here. Zeroed when
+// allocated; the counter goes up by four a launch.
+struct AdaInject {
+    float part[kAdaStreams][kAdaStreams];   // [stream][output]
+    unsigned in;
+};
+
 struct AdaScratch {
     Bf* normalized;  // [kAdaMaxColumns][kAdaTotal]
     float* lo;       // [kAdaMaxColumns][kAdaRank]
+    AdaInject* inject;   // [kAdaMaxColumns]
 };
 
 std::mutex g_mu;
@@ -420,7 +429,10 @@ AdaScratch ada_scratch(bool allocate) {
         const std::size_t norm_bytes = (std::size_t) kAdaMaxColumns * kAdaTotal * sizeof(Bf);
         const std::size_t lo_bytes = (std::size_t) kAdaMaxColumns * kAdaRank * sizeof(float);
         char* base = nullptr;
-        if (cudaMalloc(&base, norm_bytes + lo_bytes) == cudaSuccess) {
+        if (cudaMalloc(&base, hc_fp8_mix_scratch_bytes()) == cudaSuccess) {
+            s.inject = reinterpret_cast<AdaInject*>(base + norm_bytes + lo_bytes);
+            FP8_TMA_CUDA_CHECK(cudaMemset(s.inject, 0, kAdaMaxColumns * sizeof(AdaInject)));
+            FP8_TMA_CUDA_CHECK(cudaStreamSynchronize(nullptr));   // reads come on other streams
             s.normalized = reinterpret_cast<Bf*>(base);
             s.lo = reinterpret_cast<float*>(base + norm_bytes);
         } else {
@@ -436,271 +448,247 @@ AdaScratch ada_scratch(bool allocate) {
 
 __device__ __forceinline__ float ada_sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float ada_silu(float x) { return x / (1.0f + expf(-x)); }
-// Code pair p of 16 codes, as FP32
-__device__ __forceinline__ float2 ada_fp8_pair(const uint4& w, int p) {
-    const std::uint32_t v = p < 2 ? w.x : p < 4 ? w.y : p < 6 ? w.z : w.w;
-    return __half22float2(basalt::kernels::e4m3x2_f16x2((p & 1) ? v >> 16 : v));
-}
-
 __device__ __forceinline__ float ada_warp_sum(float v) {
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
     return v;
 }
 
+// A block a stream of a token. Each stream has its own norm, so no block waits for another; the last of a token's four adds
+// up the injection.
 template <AdaMode M, bool Inject>
-__global__ void ada_combine_norm_inject_kernel(AdaInputs o, const Bf* w_inject, Bf* normalized, float* inject_out) {
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int d = tid * 8;
-    const int warp = tid >> 5, lane = tid & 31;
+__global__ void ada_combine_norm_inject_kernel(AdaInputs o, const Bf* w_inject, Bf* normalized, float* inject_out, AdaInject* inject) {
+    const int s = blockIdx.x, t = blockIdx.y;
+    const int d = threadIdx.x * 8;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const std::int64_t row = (std::int64_t) t * kAdaStreams + s;
 
-    __shared__ float smem_sum[kAdaStreams][8];
-    __shared__ float smem_inv[kAdaStreams];
-    __shared__ float smem_inj[kAdaStreams][8];
+    __shared__ float sums[kAdaStreams][8];
+    __shared__ float inv;
 
-    float b[8]{};
+    // Every load goes out ahead of the first store and the first wait: the time is the memory's latency.
+    const auto load = [](const float* p, float (&v)[8]) {
+        const float4 lo = *reinterpret_cast<const float4*>(p), hi = *reinterpret_cast<const float4*>(p + 4);
+        v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+        v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+    };
+    float vals[8], gain[8], b[8]{}, gate = 0.0f;
+    uint4 iw[kAdaStreams];
+    load(o.R + row * kAdaWidth + d, vals);
+    load(o.w_norm + s * kAdaWidth + d, gain);
+    if constexpr (M != AdaMode::None) gate = o.inj_prev[row];
+    if constexpr (Inject)
+#pragma unroll
+        for (int j = 0; j < kAdaStreams; ++j)
+            iw[j] = *reinterpret_cast<const uint4*>(w_inject + (j * kAdaStreams + s) * kAdaWidth + d);
     if constexpr (M == AdaMode::Block) {
-        const float4 lo = *reinterpret_cast<const float4*>(o.bo + (std::int64_t) t * kAdaWidth + d);
-        const float4 hi = *reinterpret_cast<const float4*>(o.bo + (std::int64_t) t * kAdaWidth + d + 4);
-        b[0] = lo.x; b[1] = lo.y; b[2] = lo.z; b[3] = lo.w;
-        b[4] = hi.x; b[5] = hi.y; b[6] = hi.z; b[7] = hi.w;
+        load(o.bo + (std::int64_t) t * kAdaWidth + d, b);
     } else if constexpr (M == AdaMode::Parts) {
-        const float* p = o.c_parts + (std::int64_t) t * o.c_k * kAdaWidth + d;
-        const float* w = o.c_w + t * o.c_k;
-        float4 lo = *reinterpret_cast<const float4*>(p), hi = *reinterpret_cast<const float4*>(p + 4);
-        const float w0 = w[0];
-        b[0] = lo.x * w0; b[1] = lo.y * w0; b[2] = lo.z * w0; b[3] = lo.w * w0;
-        b[4] = hi.x * w0; b[5] = hi.y * w0; b[6] = hi.z * w0; b[7] = hi.w * w0;
-        for (int j = 1; j < o.c_k; ++j) {
-            lo = *reinterpret_cast<const float4*>(p + (std::int64_t) j * kAdaWidth);
-            hi = *reinterpret_cast<const float4*>(p + (std::int64_t) j * kAdaWidth + 4);
-            const float wj = w[j];
-            b[0] = fmaf(lo.x, wj, b[0]); b[1] = fmaf(lo.y, wj, b[1]); b[2] = fmaf(lo.z, wj, b[2]); b[3] = fmaf(lo.w, wj, b[3]);
-            b[4] = fmaf(hi.x, wj, b[4]); b[5] = fmaf(hi.y, wj, b[5]); b[6] = fmaf(hi.z, wj, b[6]); b[7] = fmaf(hi.w, wj, b[7]);
+        for (int k = 0; k < o.c_k; ++k) {
+            float part[8];
+            load(o.c_parts + ((std::int64_t) t * o.c_k + k) * kAdaWidth + d, part);
+            const float w = o.c_w[t * o.c_k + k];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) b[i] = k == 0 ? part[i] * w : fmaf(part[i], w, b[i]);
         }
         if (o.c_shared != nullptr) {
-            lo = *reinterpret_cast<const float4*>(o.c_shared + (std::int64_t) t * kAdaWidth + d);
-            hi = *reinterpret_cast<const float4*>(o.c_shared + (std::int64_t) t * kAdaWidth + d + 4);
-            b[0] += lo.x; b[1] += lo.y; b[2] += lo.z; b[3] += lo.w;
-            b[4] += hi.x; b[5] += hi.y; b[6] += hi.z; b[7] += hi.w;
+            float part[8];
+            load(o.c_shared + (std::int64_t) t * kAdaWidth + d, part);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) b[i] += part[i];
         }
     }
 
-    // Every load goes out ahead of the first store and the first wait: a block a token leaves the card idle, so the time is
-    // the memory's latency, once instead of once a stream.
-    float4 r_lo[kAdaStreams], r_hi[kAdaStreams], g_lo[kAdaStreams], g_hi[kAdaStreams];
-    float prev[kAdaStreams];
-    uint4 iw[kAdaStreams][kAdaStreams];
+    if constexpr (M != AdaMode::None) {
+        gate = 2.0f * ada_sigmoid(gate * 0.25f);
 #pragma unroll
-    for (int s = 0; s < kAdaStreams; ++s) {
-        const std::int64_t row = (std::int64_t) t * kAdaStreams + s;
-        const float* in = o.R + row * kAdaWidth + d;
-        r_lo[s] = *reinterpret_cast<const float4*>(in);
-        r_hi[s] = *reinterpret_cast<const float4*>(in + 4);
-        if constexpr (M != AdaMode::None) prev[s] = o.inj_prev[row];
-        const float* gain = o.w_norm + s * kAdaWidth + d;
-        g_lo[s] = *reinterpret_cast<const float4*>(gain);
-        g_hi[s] = *reinterpret_cast<const float4*>(gain + 4);
-        if constexpr (Inject)
-#pragma unroll
-            for (int j = 0; j < kAdaStreams; ++j)
-                iw[j][s] = *reinterpret_cast<const uint4*>(w_inject + (j * kAdaStreams + s) * kAdaWidth + d);
+        for (int i = 0; i < 8; ++i) vals[i] = fmaf(b[i], gate, vals[i]);
     }
-
-    float vals[kAdaStreams][8];
-    float sq_sum[kAdaStreams]{};
+    float sq = 0.0f;
 #pragma unroll
-    for (int s = 0; s < kAdaStreams; ++s) {
-        const std::int64_t row = (std::int64_t) t * kAdaStreams + s;
-        const float4 lo = r_lo[s], hi = r_hi[s];
-        vals[s][0] = lo.x; vals[s][1] = lo.y; vals[s][2] = lo.z; vals[s][3] = lo.w;
-        vals[s][4] = hi.x; vals[s][5] = hi.y; vals[s][6] = hi.z; vals[s][7] = hi.w;
-        if constexpr (M != AdaMode::None) {
-            const float gate = 2.0f * ada_sigmoid(prev[s] * 0.25f);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) vals[s][i] = fmaf(b[i], gate, vals[s][i]);
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) sq_sum[s] += vals[s][i] * vals[s][i];
-        if (o.R_out != nullptr && (M != AdaMode::None || o.R_out != o.R)) {
-            *reinterpret_cast<float4*>(o.R_out + row * kAdaWidth + d) =
-                make_float4(vals[s][0], vals[s][1], vals[s][2], vals[s][3]);
-            *reinterpret_cast<float4*>(o.R_out + row * kAdaWidth + d + 4) =
-                make_float4(vals[s][4], vals[s][5], vals[s][6], vals[s][7]);
-        }
+    for (int i = 0; i < 8; ++i) sq += vals[i] * vals[i];
+    if (o.R_out != nullptr && (M != AdaMode::None || o.R_out != o.R)) {
+        float* out = o.R_out + row * kAdaWidth + d;
+        *reinterpret_cast<float4*>(out) = make_float4(vals[0], vals[1], vals[2], vals[3]);
+        *reinterpret_cast<float4*>(out + 4) = make_float4(vals[4], vals[5], vals[6], vals[7]);
     }
-
-#pragma unroll
-    for (int s = 0; s < kAdaStreams; ++s) {
-        const float ws = ada_warp_sum(sq_sum[s]);
-        if (lane == 0) smem_sum[s][warp] = ws;
-    }
+    sq = ada_warp_sum(sq);
+    if (lane == 0) sums[0][warp] = sq;
     __syncthreads();
-    if (warp == 0 && lane < kAdaStreams) {
+    if (threadIdx.x == 0) {
         float tot = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) tot += smem_sum[lane][w];
-        smem_inv[lane] = rsqrtf(tot / (float) kAdaWidth + o.epsilon);
+        for (int w = 0; w < 8; ++w) tot += sums[0][w];
+        inv = rsqrtf(tot / (float) kAdaWidth + o.epsilon);
     }
     __syncthreads();
 
-    float inj_acc[kAdaStreams]{};
+    __nv_bfloat162 np[4];
 #pragma unroll
-    for (int s = 0; s < kAdaStreams; ++s) {
-        const float inv = smem_inv[s];
-        const float4 g0 = g_lo[s], g1 = g_hi[s];
-        const float gw[8]{g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
-        __nv_bfloat162 np[4];
+    for (int p = 0; p < 4; ++p)
+        np[p] = __floats2bfloat162_rn(vals[2 * p] * inv * gain[2 * p], vals[2 * p + 1] * inv * gain[2 * p + 1]);
+    *reinterpret_cast<uint4*>(normalized + row * kAdaWidth + d) = *reinterpret_cast<const uint4*>(np);
+    if constexpr (Inject) {
+        float acc[kAdaStreams]{};
 #pragma unroll
-        for (int p = 0; p < 4; ++p)
-            np[p] = __floats2bfloat162_rn(vals[s][2 * p] * inv * gw[2 * p],
-                                           vals[s][2 * p + 1] * inv * gw[2 * p + 1]);
-        *reinterpret_cast<uint4*>(normalized + (std::int64_t) t * kAdaTotal + s * kAdaWidth + d) =
-            *reinterpret_cast<const uint4*>(np);
-        if constexpr (Inject) {
-            float nf[8];
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float2 f2 = __bfloat1622float2(np[p]);
-                nf[2 * p] = f2.x;
-                nf[2 * p + 1] = f2.y;
-            }
+        for (int p = 0; p < 4; ++p) {
+            const float2 x = __bfloat1622float2(np[p]);
 #pragma unroll
             for (int j = 0; j < kAdaStreams; ++j) {
-                const auto* ip = reinterpret_cast<const __nv_bfloat162*>(&iw[j][s]);
-#pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const float2 wf = __bfloat1622float2(ip[p]);
-                    inj_acc[j] = fmaf(nf[2 * p], wf.x, inj_acc[j]);
-                    inj_acc[j] = fmaf(nf[2 * p + 1], wf.y, inj_acc[j]);
-                }
+                const float2 w = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(&iw[j])[p]);
+                acc[j] = fmaf(x.y, w.y, fmaf(x.x, w.x, acc[j]));
             }
         }
-    }
-    if constexpr (Inject) {
 #pragma unroll
         for (int j = 0; j < kAdaStreams; ++j) {
-            const float ws = ada_warp_sum(inj_acc[j]);
-            if (lane == 0) smem_inj[j][warp] = ws;
+            const float v = ada_warp_sum(acc[j]);
+            if (lane == 0) sums[j][warp] = v;
         }
         __syncthreads();
-        if (warp == 0 && lane < kAdaStreams) {
+        if (warp != 0) return;
+        AdaInject& e = inject[t];
+        if (lane < kAdaStreams) {
             float sum = 0.0f;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) sum += smem_inj[lane][w];
+            for (int w = 0; w < 8; ++w) sum += sums[lane][w];
+            *(volatile float*) &e.part[s][lane] = sum;
+        }
+        __threadfence();
+        __syncwarp();
+        int last = 0;
+        if (lane == 0) last = atomicAdd(&e.in, 1u) % kAdaStreams == kAdaStreams - 1;
+        last = __shfl_sync(0xffffffffu, last, 0);
+        __threadfence();
+        if (last && lane < kAdaStreams) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int i = 0; i < kAdaStreams; ++i) sum += *(volatile float*) &e.part[i][lane];
             inject_out[t * kAdaStreams + lane] = sum;
         }
     }
 }
 
-__global__ void ada_down_fp8_kernel(const Bf* normalized, const std::uint8_t* down_codes,
-                                    const std::uint16_t* down_scales, float* lo) {
-    const int t = blockIdx.y;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + warp;
-    const Bf* xn = normalized + (std::int64_t) t * kAdaTotal;
-    const std::uint8_t* w = down_codes + (std::int64_t) r * kAdaTotal;
-
-    // The loads of kAhead steps go out together: a window's rows leave most of the card idle, so the time is the
-    // memory's latency, once a batch instead of once a step.
-    constexpr int kStep = 32 * 16, kAhead = 8;
-    static_assert(kAdaTotal % (kStep * kAhead) == 0);
-    float acc = 0.0f;
-    for (int d0 = lane * 16; d0 < kAdaTotal; d0 += kStep * kAhead) {
-        uint4 w4[kAhead], x0[kAhead], x1[kAhead];
-#pragma unroll
-        for (int i = 0; i < kAhead; ++i) {
-            const int d = d0 + i * kStep;
-            w4[i] = *reinterpret_cast<const uint4*>(w + d);
-            x0[i] = *reinterpret_cast<const uint4*>(xn + d);
-            x1[i] = *reinterpret_cast<const uint4*>(xn + d + 8);
-        }
-#pragma unroll
-        for (int i = 0; i < kAhead; ++i) {
-            const __nv_bfloat162* xp0 = reinterpret_cast<const __nv_bfloat162*>(&x0[i]);
-            const __nv_bfloat162* xp1 = reinterpret_cast<const __nv_bfloat162*>(&x1[i]);
-#pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float2 xf0 = __bfloat1622float2(xp0[p]);
-                const float2 xf1 = __bfloat1622float2(xp1[p]);
-                const float2 w0 = ada_fp8_pair(w4[i], p), w1 = ada_fp8_pair(w4[i], p + 4);
-                acc = fmaf(xf0.x, w0.x, acc);
-                acc = fmaf(xf0.y, w0.y, acc);
-                acc = fmaf(xf1.x, w1.x, acc);
-                acc = fmaf(xf1.y, w1.y, acc);
-            }
-        }
-    }
-    acc = ada_warp_sum(acc);
-    if (lane == 0) {
-        const float sc = __bfloat162float(*reinterpret_cast<const Bf*>(down_scales + r));
-        lo[t * kAdaRank + r] = ada_silu(acc * sc * 0.25f);
-    }
+// D += A B: A 16 rows of 16, B 16 rows of 8 tokens, FP16 in, FP32 sums
+__device__ __forceinline__ void ada_mma(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+// Word i of 16 E4M3 codes as two FP16 pairs of the codes' values / 256, exact, the subnormals too
+__device__ __forceinline__ void ada_codes_f16(const uint4& w, int i, unsigned& lo, unsigned& hi) {
+    const unsigned v = i == 0 ? w.x : i == 1 ? w.y : i == 2 ? w.z : w.w;
+    const auto widen = [](unsigned u) {
+        u = (u | (u << 8)) & 0x00ff00ffu;
+        return ((u & 0x007f007fu) << 7) | ((u & 0x00800080u) << 8);
+    };
+    lo = widen(v & 0xffffu);
+    hi = widen(v >> 16);
+}
+__device__ __forceinline__ unsigned ada_f16_pair(float x, float y) {
+    const __half2 h = __floats2half2_rn(x, y);
+    return *reinterpret_cast<const unsigned*>(&h);
+}
+__device__ __forceinline__ unsigned ada_f16_pair(unsigned bf16x2) {
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bf16x2));
+    return ada_f16_pair(f.x, f.y);
 }
 
-// A warp a feature, a lane a (stream, span of 32 rank values): lane = 8 stream + span. The weights are read once for all of
-// the block's tokens, [kAdaTile blockIdx.y, + T), and every load goes out ahead of the first wait.
-constexpr int kAdaTile = 4, kAdaUpWarps = 8;
-template <int T>
-__global__ void __launch_bounds__(32 * kAdaUpWarps) ada_up_mix_fp8_kernel(const Bf* normalized, const float* lo, const std::uint8_t* up_codes,
-                                      const std::uint16_t* up_scales, float* mixed, int columns) {
-    // [token][quarter of a span][span]: the lanes' reads of one quarter fall in distinct banks
-    __shared__ float4 s_lo[T][8][8];
-    const int t0 = blockIdx.y * kAdaTile, nt = min(T, columns - t0);
-    const int tid = threadIdx.x, lane = tid & 31, k = lane & 7, s = lane >> 3;
-    const int j = blockIdx.x * kAdaUpWarps + (tid >> 5);
-    const int row = s * kAdaWidth + j;
-    const uint4* w = reinterpret_cast<const uint4*>(up_codes + (std::int64_t) row * kAdaRank) + 2 * k;
-    const uint4 w0 = w[0], w1 = w[1];
-    Bf scale{}, norm[T];
-    if (k == 0) {
-        scale = *reinterpret_cast<const Bf*>(up_scales + row);
-#pragma unroll
-        for (int t = 0; t < T; ++t)
-            if (t < nt) norm[t] = normalized[(std::int64_t) (t0 + t) * kAdaTotal + row];
-    }
-    static_assert(kAdaRank == 256 && kAdaStreams * 8 == 32);
-    if (tid < kAdaRank / 4) {
-        float4 v[T];
-#pragma unroll
-        for (int t = 0; t < T; ++t)
-            if (t < nt) v[t] = reinterpret_cast<const float4*>(lo + (t0 + t) * kAdaRank)[tid];
-#pragma unroll
-        for (int t = 0; t < T; ++t)
-            if (t < nt) s_lo[t][tid & 7][tid >> 3] = v[t];
-    }
-    __syncthreads();
+// In both products a quad g of a warp holds the matrix rows g and g + 8 and the token g, and lane q of the quad the
+// columns 16 q .. 16 q + 15 of every 64: what a lane loads is what its registers take, with no step between.
+constexpr int kAdaTokens = 8;
 
-    float dot[T]{};
+// A block: 16 ranks by 8 tokens, each warp a sixteenth of the columns. Any number of tokens gives a token the same bits.
+__global__ void ada_down_fp8_kernel(const Bf* normalized, const std::uint8_t* down_codes, const std::uint16_t* down_scales, float* lo,
+                                    int columns) {
+    constexpr int kWarps = 16, kSpan = kAdaTotal / kWarps, kAhead = 4;
+    static_assert(kSpan % (64 * kAhead) == 0 && kAdaRank % 16 == 0);
+    __shared__ float part[kWarps][4][32];
+    const int t0 = blockIdx.y * kAdaTokens, r0 = blockIdx.x * 16;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+    const bool live = t0 + g < columns;
+    const std::uint8_t* w = down_codes + (std::int64_t) (r0 + g) * kAdaTotal + warp * kSpan + q * 16;
+    const Bf* x = normalized + (std::int64_t) (t0 + g) * kAdaTotal + warp * kSpan + q * 16;
+    float acc[4]{};
+    for (int d0 = 0; d0 < kSpan; d0 += 64 * kAhead) {
+        uint4 wa[kAhead], wb[kAhead], xs[kAhead][2]{};
 #pragma unroll
-    for (int q = 0; q < 4; ++q) {   // the span's values 4 q .. and 16 + 4 q .. in turn
-        const float2 a0 = ada_fp8_pair(w0, 2 * q), a1 = ada_fp8_pair(w1, 2 * q);
-        const float2 a2 = ada_fp8_pair(w0, 2 * q + 1), a3 = ada_fp8_pair(w1, 2 * q + 1);
-#pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float4 x0 = s_lo[t][q][k];
-            const float4 x1 = s_lo[t][q + 4][k];
-            float v = dot[t];
-            v = fmaf(x0.x, a0.x, v); v = fmaf(x1.x, a1.x, v);
-            v = fmaf(x0.y, a0.y, v); v = fmaf(x1.y, a1.y, v);
-            v = fmaf(x0.z, a2.x, v); v = fmaf(x1.z, a3.x, v);
-            v = fmaf(x0.w, a2.y, v); v = fmaf(x1.w, a3.y, v);
-            dot[t] = v;
+        for (int i = 0; i < kAhead; ++i) {
+            const int d = d0 + 64 * i;
+            wa[i] = *reinterpret_cast<const uint4*>(w + d);
+            wb[i] = *reinterpret_cast<const uint4*>(w + 8 * kAdaTotal + d);
+            if (live) {
+                xs[i][0] = *reinterpret_cast<const uint4*>(x + d);
+                xs[i][1] = *reinterpret_cast<const uint4*>(x + d + 8);
+            }
         }
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                unsigned a[4];
+                ada_codes_f16(wa[i], k, a[0], a[2]);
+                ada_codes_f16(wb[i], k, a[1], a[3]);
+                const uint4& v = xs[i][k >> 1];
+                ada_mma(acc, a, ada_f16_pair(k & 1 ? v.z : v.x), ada_f16_pair(k & 1 ? v.w : v.y));
+            }
     }
 #pragma unroll
-    for (int t = 0; t < T; ++t) {
-        if (t >= nt) break;
-        float v = dot[t];
+    for (int i = 0; i < 4; ++i) part[warp][i][lane] = acc[i];
+    __syncthreads();
+    if (warp >= 4) return;
+    float sum = 0.0f;
 #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-        const float g = k == 0 ? ada_sigmoid(v * __bfloat162float(scale)) : 0.0f, n = k == 0 ? __bfloat162float(norm[t]) : 0.0f;
+    for (int p = 0; p < kWarps; ++p) sum += part[p][warp][lane];
+    const int t = t0 + 2 * q + (warp & 1), r = r0 + g + (warp >> 1) * 8;
+    if (t < columns) lo[t * kAdaRank + r] = ada_silu(sum * __bfloat162float(*reinterpret_cast<const Bf*>(down_scales + r)) * 64.0f);
+}
+
+// A warp: four features by 8 tokens, its 16 rows the features in each of the four streams.
+constexpr int kAdaUpWarps = 2;
+__global__ void ada_up_mix_fp8_kernel(const Bf* normalized, const float* lo, const std::uint8_t* up_codes, const std::uint16_t* up_scales,
+                                      float* mixed, int columns) {
+    static_assert(kAdaRank == 256 && kAdaStreams == 4);
+    const int t0 = blockIdx.y * kAdaTokens, lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3;
+    const int j = (blockIdx.x * kAdaUpWarps + (threadIdx.x >> 5)) * 4 + (g & 3);
+    const int row[2] = {(g >> 2) * kAdaWidth + j, ((g >> 2) + 2) * kAdaWidth + j}, t[2] = {t0 + 2 * q, t0 + 2 * q + 1};
+    const bool live = t0 + g < columns;
+    uint4 w[2][4];
+    float4 x[4][4]{};
+    Bf scale[2], norm[2][2]{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) w[h][i] = reinterpret_cast<const uint4*>(up_codes + (std::int64_t) row[h] * kAdaRank)[4 * i + q];
+        if (live)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) x[i][k] = reinterpret_cast<const float4*>(lo + (t0 + g) * kAdaRank)[4 * (4 * i + q) + k];
+    }
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        scale[h] = *reinterpret_cast<const Bf*>(up_scales + row[h]);
+#pragma unroll
+        for (int c = 0; c < 2; ++c)
+            if (t[c] < columns) norm[h][c] = normalized[(std::int64_t) t[c] * kAdaTotal + row[h]];
+    }
+
+    float acc[4]{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            unsigned a[4];
+            ada_codes_f16(w[0][i], k, a[0], a[2]);
+            ada_codes_f16(w[1][i], k, a[1], a[3]);
+            ada_mma(acc, a, ada_f16_pair(x[i][k].x, x[i][k].y), ada_f16_pair(x[i][k].z, x[i][k].w));
+        }
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
         float sum = 0.0f;
 #pragma unroll
-        for (int i = 0; i < kAdaStreams; ++i) sum = fmaf(__shfl_sync(0xffffffffu, g, 8 * i), __shfl_sync(0xffffffffu, n, 8 * i), sum);
-        if (lane == 0) mixed[(std::int64_t) (t0 + t) * kAdaWidth + j] = sum * 0.25f;
+        for (int h = 0; h < 2; ++h)
+            sum += ada_sigmoid(acc[2 * h + c] * 256.0f * __bfloat162float(scale[h])) * __bfloat162float(norm[h][c]);
+        sum += __shfl_xor_sync(0xffffffffu, sum, 16);   // streams 0 and 2 with 1 and 3
+        if (g < 4 && t[c] < columns) mixed[(std::int64_t) t[c] * kAdaWidth + j] = sum * 0.25f;
     }
 }
 
@@ -715,7 +703,7 @@ __global__ void ada_tap_bf16_kernel(const float* __restrict__ src, std::uint16_t
 
 std::uint64_t hc_fp8_mix_scratch_bytes() {
     return (std::size_t) kAdaMaxColumns * kAdaTotal * sizeof(Bf) +
-           (std::size_t) kAdaMaxColumns * kAdaRank * sizeof(float);
+           (std::size_t) kAdaMaxColumns * kAdaRank * sizeof(float) + kAdaMaxColumns * sizeof(AdaInject);
 }
 
 bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
@@ -750,27 +738,21 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     const Bf* w_inj = reinterpret_cast<const Bf*>(a.w_inject);
     const AdaMode mode = !a.apply ? AdaMode::None : a.c_parts != nullptr ? AdaMode::Parts : AdaMode::Block;
     const auto launch_combine = [&]<AdaMode M>() {
+        const dim3 grid(kAdaStreams, a.T);
         if (w_inj != nullptr)
-            ada_combine_norm_inject_kernel<M, true><<<a.T, 256, 0, stream>>>(in, w_inj, s.normalized, a.inject_out);
+            ada_combine_norm_inject_kernel<M, true><<<grid, 256, 0, stream>>>(in, w_inj, s.normalized, a.inject_out, s.inject);
         else
-            ada_combine_norm_inject_kernel<M, false><<<a.T, 256, 0, stream>>>(in, nullptr, s.normalized, nullptr);
+            ada_combine_norm_inject_kernel<M, false><<<grid, 256, 0, stream>>>(in, nullptr, s.normalized, nullptr, nullptr);
     };
     switch (mode) {
     case AdaMode::None: launch_combine.template operator()<AdaMode::None>(); break;
     case AdaMode::Block: launch_combine.template operator()<AdaMode::Block>(); break;
     case AdaMode::Parts: launch_combine.template operator()<AdaMode::Parts>(); break;
     }
-    ada_down_fp8_kernel<<<dim3(kAdaRank / 8, a.T), 256, 0, stream>>>(s.normalized, down.codes, down.scales, s.lo);
-    const auto launch_up = [&]<int T>() {
-        ada_up_mix_fp8_kernel<T><<<dim3(kAdaWidth / kAdaUpWarps, (a.T + kAdaTile - 1) / kAdaTile), 32 * kAdaUpWarps, 0, stream>>>(
-            s.normalized, s.lo, up.codes, up.scales, a.mixed, a.T);
-    };
-    switch (a.T) {
-    case 1: launch_up.template operator()<1>(); break;
-    case 2: launch_up.template operator()<2>(); break;
-    case 3: launch_up.template operator()<3>(); break;
-    default: launch_up.template operator()<kAdaTile>(); break;
-    }
+    const int tiles = (a.T + kAdaTokens - 1) / kAdaTokens;
+    ada_down_fp8_kernel<<<dim3(kAdaRank / 16, tiles), 512, 0, stream>>>(s.normalized, down.codes, down.scales, s.lo, a.T);
+    ada_up_mix_fp8_kernel<<<dim3(kAdaWidth / 4 / kAdaUpWarps, tiles), 32 * kAdaUpWarps, 0, stream>>>(s.normalized, s.lo, up.codes, up.scales,
+                                                                                               a.mixed, a.T);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     if (a.tap_bf16 != nullptr) {
         const std::int64_t ld = a.tap_ld > 0 ? a.tap_ld : a.n_embd;
