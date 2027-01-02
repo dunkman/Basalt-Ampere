@@ -323,6 +323,22 @@ void Runtime::clear_conversation_cache() {
     report_conversations();
 }
 
+bool Runtime::forget_held_rows() {
+    if (solo_busy || batch_on()) return false;
+    finish_park_prefault(false);
+    for (int b = 0; b < (int) bs.size(); ++b)
+        if (!bs[(size_t) b].ids.empty() || bs[(size_t) b].cached) drop_slot(b);
+    clear_solo_book();
+    if (conversations) {
+        conversations->limit_reuse(0);
+        conversations->clear();
+        (void) conversations->take_spilled();
+        (void) conversations->take_freed();
+    }
+    rows_written.assign(rows_written.size(), false);
+    return true;
+}
+
 void Runtime::shed_if_low() {
     if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {
         park_shed_drop_.reset();

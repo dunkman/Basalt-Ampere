@@ -184,6 +184,9 @@ release-vram-commit.doc = {type = "switch", default = "off", text = "Flash-Next 
 prompt-cache.flag = {value = "N", type = "int", min = 0, default = 6}
 prompt-cache.help = "--serve: keep N conversation checkpoints between requests (default {default}, ~118 MB\nof RAM each; 0 = read every prompt from the start)"
 prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start."}
+input-rows.flag = {value = "N", type = "int", min = 0, default = 0}
+input-rows.help = "--serve: reserve N extra embedding rows past the vocabulary for ROWS commands (default {default} = off)"
+input-rows.doc = {type = "rows", default = "0 (off)", text = "Reserve extra embedding rows past the vocabulary for external encoder inputs via the `--serve` `ROWS` command."}
 checkpoint-pool-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
 checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints share, held from the start\n(default {default}); past it the least recently used checkpoint leaves"
 checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}

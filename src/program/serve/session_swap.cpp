@@ -302,6 +302,38 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
+// ROWS <at> <count> <file>: float32 embedding rows for token ids n_vocab + at .., replying `ROWS OK <first_id>` or `ROWS ERR <why>`.
+void SessionRuntime::rows_command(const std::string& cmd) {
+    int at = -1, count = 0, name = 0;
+    std::string why;
+    const int cap = session().input_row_capacity();
+    if (solo_busy || batch_on()) {
+        why = "a request is running";
+    } else if (cap <= 0) {
+        why = "no input rows reserved (pass --input-rows N)";
+    } else if (std::sscanf(cmd.c_str(), "ROWS %d %d %n", &at, &count, &name) != 2 || name == 0 ||
+               at < 0 || count < 1 || count > cap || at > cap - count) {
+        why = "want ROWS <at> <count> <file> inside a table of " + std::to_string(cap) + " rows";
+    } else {
+        std::vector<float> rows((size_t) count * (size_t) model_.desc().n_embd);
+        std::FILE* f = std::fopen(cmd.c_str() + name, "rb");
+        const bool whole = f != nullptr && std::fread(rows.data(), sizeof(float), rows.size(), f) == rows.size() && std::fgetc(f) == EOF;
+        if (f != nullptr) std::fclose(f);
+        if (!whole) why = "the file does not hold exactly these rows";
+        else {
+            rows_written.resize((size_t) cap);
+            const auto first = rows_written.begin() + at;
+            if (disk.enabled()) why = "rows cannot be told apart in conversations kept on disk: turn that tier off";
+            else if (std::find(first, first + count, true) != first + count && !forget_held_rows()) why = "a request is running";
+            else if (const basalt::model::Result r = session().set_input_rows(rows.data(), count, at); !r.ok()) why = r.message;
+            if (why.empty()) std::fill(first, first + count, true);
+        }
+    }
+    if (why.empty()) std::printf("ROWS OK %lld\n", (long long) n_vocab + at);
+    else std::printf("ROWS ERR %s\n", why.c_str());
+    std::fflush(stdout);
+}
+
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>

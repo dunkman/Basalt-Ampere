@@ -1,4 +1,5 @@
 // src/dense/session_prompt.cpp - a dense session's prompt: its chunks, an image's encoding and its rows.
+#include "input_rows.hpp"
 #include "session_internal.hpp"
 
 namespace basalt::dense {
@@ -88,6 +89,13 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
     std::string err;
     if (!m_.vision_attach((w / 16) * (h / 16) / 4, err)) return fail(err);
     if (!m_.encoder->encode(patches, vision::Size{w, h}, rows)) return fail("the vision encoder failed: " + m_.encoder->last_error());
+    return {};
+}
+
+Result Session::set_input_rows(const float* rows, int n_rows, int at) {
+    std::string err;
+    if (!float32_to_bf16_rows(rows, n_rows, at, m_.w.n_input_rows, g_.n_embd, m_.w.input_rows, err))
+        return fail(m_.o.arch + ": " + err);
     return {};
 }
 

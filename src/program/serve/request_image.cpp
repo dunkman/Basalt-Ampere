@@ -63,7 +63,10 @@ Flow Request::prepare_prompt() {
     }
     if (from_text) { std::printf("PT %lld %lld\n", (long long) n, want); std::fflush(stdout); }
     bad = false;
-    for (int64_t t : ids) bad = bad || t < 0 || t >= runtime_.n_vocab;
+    int64_t id_end = runtime_.n_vocab;
+    // Penalties, logit bias, and prompt scoring index the vocabulary by prompt ids: allow extra rows only without them.
+    if (req_penalty_last_n == 0 && !req_bias_present && req_score < 0 && !ppl) id_end += runtime_.input_row_capacity();
+    for (int64_t t : ids) bad = bad || t < 0 || t >= id_end;
     if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); return Flow::next; }
     // An empty idle batch slot on a model that copies slot checkpoints defers KV backing until restore() checks for a
     // live slot prefix, so COW prefix sharing maps shared granules first without allocating and unmapping private VRAM.

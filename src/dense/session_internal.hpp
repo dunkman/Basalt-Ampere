@@ -58,6 +58,8 @@ public:
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
 
     bool copy_drafts() const override { return max_window() > 1; }
+    int input_row_capacity() const override { return m_.w.n_input_rows; }
+    Result set_input_rows(const float* rows, int n_rows, int at) override;
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
     int block_width(int n) const;
     // session_draft.cpp

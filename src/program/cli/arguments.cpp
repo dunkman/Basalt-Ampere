@@ -239,6 +239,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
                                                           : CommonOptions::ConversationParkMode::Auto;
         break;
     case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
+    case Flag::input_rows: o.input_rows = (int) v.number; break;
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
     case Flag::turn_token: o.turn_token = v.number; o.turn_token_given = true; break;
     case Flag::tail_role_token: o.tail_role_token = v.number; break;

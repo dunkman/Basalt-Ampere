@@ -126,6 +126,7 @@ struct LoadRequest {
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name (none: nothing of them is allocated, launched or logged)
     bool kv_host_vmm = false;         ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    int input_rows = 0;               ///< --input-rows: extra embedding rows past n_vocab for ROWS commands (0 = off)
     bool kv_host_vmm_auto = false;    ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
     bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
@@ -678,6 +679,12 @@ public:
     /// encode_image gave it.
     virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid,
                                       const PrefillCallbacks& = {});
+    /// Extra embedding rows supplied by a client: token id n_vocab + at reads row at in any prompt read or decode window.
+    virtual int input_row_capacity() const { return 0; }
+    virtual Result set_input_rows(const float* rows, int n_rows, int at) {
+        (void) rows; (void) n_rows; (void) at;
+        return {Status::NotImplemented, "this model takes no input rows"};
+    }
     /// Adjacent complete pictures of one shape within a checkpoint interval. NotImplemented means no session state changed and the
     /// caller may feed the first picture through prefill_embeddings.
     virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {});
