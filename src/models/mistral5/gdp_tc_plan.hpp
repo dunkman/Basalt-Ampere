@@ -1,6 +1,8 @@
 // src/models/mistral5/gdp_tc_plan.hpp - pure-C++ sizing and eligibility helpers for the chunk-16 tensor-core GDP scan.
 #pragma once
 
+#include "basalt/core/alloc_granule.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +54,23 @@ inline bool gdp_tc_can_own(uint64_t spare, uint64_t own_bytes) {
 /// remaining below mandatory buffers, pass streams, host KV staging, and scan-fork buffers.
 inline uint64_t gdp_tc_loan_take(bool /*protect*/, uint64_t loan, uint64_t aligned_bytes) {
     return aligned_bytes > 0 && loan >= aligned_bytes ? aligned_bytes : 0;
+}
+
+/// Chunk count whose strip scratch fits: `chunks` when its bytes fit `spare` owned VRAM (rounded up to the device
+/// allocation granule) or `loan_pool` (the unused end of the loan), else its halves down to `kGdpTcMinChunks`;
+/// 0 when neither holds even that.
+inline int gdp_tc_fit_chunks(int chunks, int heads, uint64_t spare, uint64_t loan_pool) {
+    if (heads <= 0 || chunks <= 0) return 0;
+    const uint64_t pool_end = loan_pool & ~uint64_t(255u);
+    for (int c = chunks;;) {
+        const uint64_t b = gdp_tc_strip_bytes(heads, c);
+        if (!b || b > std::numeric_limits<uint64_t>::max() - 255u) return 0;
+        const uint64_t aligned = (b + 255u) & ~uint64_t(255u);
+        if (gdp_tc_can_own(spare, basalt::core::cuda_malloc_bytes(b)) || gdp_tc_loan_take(false, pool_end, aligned) > 0)
+            return c;
+        if (c <= kGdpTcMinChunks) return 0;
+        c = std::max(kGdpTcMinChunks, c / 2);
+    }
 }
 
 enum class GdpTcMode {

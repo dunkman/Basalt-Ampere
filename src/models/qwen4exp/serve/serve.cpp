@@ -255,7 +255,11 @@ void Engine::warm_prompt_path(Session& s) {
     int64_t small = basalt::model::flag_default::short_read + 2;
     const bool warmed_small = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() &&
                               o.short_read < small - 1 && small < n1 && small < n2 && pass(small);
+    // Where a read of several chunks will lend (its buffers do not fit beside its headroom), the first pass lends too:
+    // the loan is then warm for it.  The second pass warms the buffers a single chunk keeps for itself.
+    warm_loan = own_chunk_shortfall(chunk, 2 * chunk).value_or(0) > 0;
     const bool a = pass(n1);
+    warm_loan = false;
     const bool b = pass(n2);
     drive.d.usage = usage;
     cudaDeviceSynchronize();

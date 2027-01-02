@@ -11,6 +11,80 @@
 
 namespace native_expert_parity_test {
 
+// Many groups of a grid-format expert pair through the tiled kernels and through the older ones: the same bits for groups of one to six
+// entries, for more groups than the launch has group rows, with the grid padded far past them, and for fewer groups than group rows.
+static int grid_groups(cudaStream_t s, const basalt::kernels::NativeExpertLayout& L, const std::vector<uint8_t>& blob, const void* xq) {
+    constexpr int kGroups = 37, kFew = 3, kCap = 90, kEnt = 160;
+    // a second expert: the first one's up rows and down rows, each in reverse order
+    std::vector<uint8_t> other(blob.size());
+    for (int64_t r = 0; r < L.n_ff; ++r)
+        std::memcpy(&other[L.up_off + r * L.up_row], &blob[L.up_off + (L.n_ff - 1 - r) * L.up_row], L.up_row);
+    for (int64_t r = 0; r < L.n_embd; ++r)
+        std::memcpy(&other[L.down_off + r * L.d_row], &blob[L.down_off + (L.n_embd - 1 - r) * L.d_row], L.d_row);
+    std::vector<void*> held;
+    const auto device = [&](size_t bytes, const void* from) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess || (from && cudaMemcpy(p, from, bytes, cudaMemcpyHostToDevice) != cudaSuccess)) {
+            std::printf("grid groups: %s\n", cudaGetErrorString(cudaGetLastError()));
+            std::exit(1);
+        }
+        held.push_back(p);
+        return p;
+    };
+    const unsigned long long blobs[2] = {(unsigned long long) device(blob.size(), blob.data()),
+                                         (unsigned long long) device(other.size(), other.data())};
+    std::vector<unsigned long long> ptr(kCap, 0);
+    std::vector<int32_t> start(kCap + 2, 0), tok(kEnt, 0), dst(kEnt, 0);
+    int n = 0;
+    for (int g = 0; g < kGroups; ++g) {
+        ptr[g] = blobs[g % 2];
+        start[g] = n;
+        for (int i = 0; i <= g % 6; ++i, ++n) tok[n] = (g + i) % NT;
+    }
+    for (int g = kGroups; g < kCap + 2; ++g) start[g] = n;
+    for (int e = 0; e < n; ++e) dst[e] = n - 1 - e;
+    const auto* dptr = (const unsigned long long*) device(ptr.size() * 8, ptr.data());
+    const auto* dstart = (const int32_t*) device(start.size() * 4, start.data());
+    const auto* dcount = (const int32_t*) device(4, &kGroups);
+    const auto* dcount_few = (const int32_t*) device(4, &kFew);
+    const auto* ddst = (const int32_t*) device(dst.size() * 4, dst.data());
+    const auto* dtok = (const int32_t*) device(tok.size() * 4, tok.data());
+    void* scratch = device(basalt::kernels::native_expert_scratch_bytes(L, kEnt), nullptr);
+    float* out = (float*) device((size_t) n * L.n_embd * 4, nullptr);
+    std::vector<float> want((size_t) n * L.n_embd), got(want.size());
+    double us[2] = {};
+    int failures = 0;
+    for (const auto& [groups, rows] : {std::pair{kGroups, kGroups}, std::pair{kGroups, kCap}, std::pair{kFew, kCap}}) {
+        const int live = start[groups];
+        for (const bool old : {true, false}) {
+            basalt::kernels::iq_set_old_kernels(old);
+            cudaMemsetAsync(out, 0xff, want.size() * 4, s);   // a row no kernel writes stays NaN
+            const auto run = [&] {
+                basalt::kernels::native_expert_grouped(L, dptr, dstart, groups == kFew ? dcount_few : dcount, ddst, dtok, kCap, kEnt, xq,
+                                                       scratch, out, s, rows);
+            };
+            run();
+            cudaStreamSynchronize(s);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 20; ++i) run();
+            cudaStreamSynchronize(s);
+            us[old] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
+            cudaMemcpy((old ? want : got).data(), out, want.size() * 4, cudaMemcpyDeviceToHost);
+        }
+        basalt::kernels::iq_set_old_kernels(false);
+        // entry e's row is n - 1 - e: the live groups write the last rows, and the groups past them leave theirs alone
+        const auto written = want.end() - (ptrdiff_t) live * L.n_embd;
+        const bool complete = std::all_of(written, want.end(), [](float v) { return std::isfinite(v); }) &&
+                              std::all_of(want.begin(), written, [](float v) { return std::isnan(v); });
+        const bool same = std::memcmp(want.data(), got.data(), want.size() * 4) == 0;
+        std::printf("bench gateless grid formats, %d groups of %d entries, %d group rows: %.1f us, older kernels %.1f us: %s\n", groups, live, rows,
+                    us[0], us[1], same && complete ? "bitwise equal" : "MISMATCH");
+        failures += !same || !complete;
+    }
+    for (void* p : held) cudaFree(p);
+    return failures + (cudaGetLastError() != cudaSuccess);
+}
+
 static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
@@ -197,6 +271,10 @@ static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type)
             for (int i = 0; i < n; ++i)
                 if (std::memcmp(&many[dst[i] * GH], &got_g[tok[i] * GH], GH * 4) != 0) ++failures;
         }
+        const auto grid_type = [](ggml_type t) {
+            return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S;
+        };
+        if (grid_type(up_type) && grid_type(down_type)) failures += grid_groups(s, L, blob, dxq);
         double max_abs = 0., max_rel = 0.;
         size_t worst = 0;
         for (size_t i = 0; i < full.size(); ++i) {
@@ -689,6 +767,7 @@ int check_gateless(cudaStream_t s) {
         {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_K},
         {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS},
         {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XXS},
         {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S},
         {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S},
         {GGML_TYPE_MXFP4, GGML_TYPE_IQ3_XXS},

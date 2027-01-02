@@ -38,7 +38,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
-| Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (at `2048 x 512` the tail also covers `Q4_K`, `Q5_K` and `IQ4_XS` down and the i-quant down rows of non-uniform files such as ISTA's GSQ-RCO builds), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
+| Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (at `2048 x 512` the tail also covers `Q4_K`, `Q5_K` and `IQ4_XS` down and the i-quant down rows of non-uniform files such as ISTA's GSQ-RCO builds), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `IQ2`, `IQ3`, `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
@@ -311,6 +311,25 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 | Fused int8 v2 prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05258 ± 0.00403 | 94.47 ± 0.24% | — |
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
+
+### Native GGUF GSQ-RCO `IQ3_XXS` (fused int8 v2 prefill with i-quant down rows)
+
+Scored over the full [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, `--max-context 36864`, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing the fused int8 v2 prompt path with the MMQ prompt path on the same pack (`IQ2` and `IQ3` rows; 39 of 40 layers take v2, the layer with `IQ1_M` gate/up rows stays on MMQ), 7,000 experts resident in both. On the test card the v2 path starts at prompt chunks of 5,120 tokens, which only the 7 long conversations reach. For the run over all conversations a test build lowered that threshold to 65 tokens, so that shorter prompts take the v2 path too.
+
+| Path | Scope | KLD mean | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| MMQ prefill, chunks >= 5,120 | 7 long convs (4,011 rows) | 0.10703 ± 0.00844 | 91.40 ± 0.49% | 1.09946 ± 0.00838 |
+| Fused int8 v2 prefill, chunks >= 5,120 | 7 long convs (4,011 rows) | 0.10658 ± 0.00671 | 91.50 ± 0.38% | 1.10250 ± 0.00752 |
+| MMQ prefill, chunks >= 65 | all 417 convs (205,459 rows) | 0.16154 ± 0.00778 | 90.12 ± 0.36% | 1.15278 ± 0.00797 |
+| Fused int8 v2 prefill, chunks >= 65 | all 417 convs (205,459 rows) | 0.16188 ± 0.00781 | 90.13 ± 0.37% | 1.15277 ± 0.00797 |
+
+Paired on the same rows, v2 against MMQ is `dKLD +0.00034 ± 0.00028` and `dtop-1 +0.015 ± 0.025` points over all 417 conversations (108 of them identical in every row; of the others 159 lower and 150 higher), and `dKLD -0.0004 ± 0.0020` and `dtop-1 +0.10 ± 0.22` points on the 7 long conversations (3 lower, 4 higher). Each ± is one standard error. The 95% bootstrap intervals of dKLD are -0.0002 to +0.0009 over all conversations and -0.0046 to +0.0033 on the long ones. Both include zero, so no difference is measurable.
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-MTP-DFlash2.basalt --quality ref_qwen4_35b_assistant.safetensors \
+  --quality-role assistant --quality-max-context 36864 --quality-boot 2000 -- \
+  --kv int8 --spec 0 --max-context 36864 --ple-io ram --ram-reserve-mib 3072 --expert-cache 7000 --adapt-swaps 0 --reproducible
+```
 
 ### Native GGUF `UD-IQ3_XXS` (AVX-512 IQ gate/up rows without VBMI)
 

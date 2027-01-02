@@ -58,6 +58,36 @@ int main() {
     expect_int(gdp_tc_choose_chunks(2048, N, H, false), 128, "rows=2048 gives 128 chunks");
     expect_int(gdp_tc_choose_chunks(16384, N, H, false), 128, "rows=16384 caps at 128 chunks");
     expect_int(gdp_tc_choose_chunks(16384, N, H, true), 0, "external loan disables scratch");
+
+    // The strip scratch fits the widest chunk count the card can hold; the count halves when the full one does not fit.
+    expect_int(gdp_tc_fit_chunks(128, H, (uint64_t) 64 << 20, 0), 128, "128 chunks fit 64 MiB of spare");
+    expect_int(gdp_tc_fit_chunks(128, H, kScr128, 0), 64, "the 128-chunk strip rounds up past its own bytes");
+    expect_int(gdp_tc_fit_chunks(128, H, (uint64_t) 58 << 20, 0), 64, "58 MiB spare halves to 64 chunks");
+    expect_int(gdp_tc_fit_chunks(128, H, 0, (uint64_t) 32 << 20), 64, "32 MiB loan tail halves to 64 chunks");
+    expect_int(gdp_tc_fit_chunks(128, H, 0, (uint64_t) 4 << 20), 8, "4 MiB loan tail fits the fewest chunks");
+    expect_int(gdp_tc_fit_chunks(96, H, 0, (uint64_t) 4 << 20), 8, "96 chunks halve down to the fewest chunks in a 4 MiB loan");
+    expect_int(gdp_tc_fit_chunks(128, H, 0, (uint64_t) 3 << 20), 0, "3 MiB loan tail is below the fewest chunks");
+    expect_int(gdp_tc_fit_chunks(0, H, kScr128, kScr128), 0, "no chunks asked");
+    expect_int(gdp_tc_fit_chunks(128, 0, kScr128, kScr128), 0, "no heads");
+    expect(gdp_tc_fit_chunks(4, H, kScr128, kScr128) <= 4, "fewer than the fewest chunks are not widened");
+    expect_int(gdp_tc_fit_chunks(4, H, 0, 0), 0, "no room gives no chunks");
+    // Every count the fit returns can be placed by the planner (owned or loan), on a protected loan too.
+    for (int chunks : {8, 16, 24, 48, 64, 96, 128}) {
+        for (uint64_t spare : {uint64_t(0), uint64_t(1) << 20, uint64_t(4) << 20, uint64_t(16) << 20,
+                               uint64_t(58) << 20, uint64_t(64) << 20, kScr128 * 2}) {
+            for (uint64_t loan : {uint64_t(0), uint64_t(3) << 20, uint64_t(4) << 20, uint64_t(15) << 20,
+                                  uint64_t(31) << 20, uint64_t(62) << 20, uint64_t(96) << 20}) {
+                const int c = gdp_tc_fit_chunks(chunks, H, spare, loan);
+                if (c <= 0) continue;
+                expect(c <= chunks, "the fit never widens past the count it was asked for");
+                const uint64_t b = gdp_tc_strip_bytes(H, c);
+                for (bool protect : {false, true}) {
+                    const GdpTcPlan tp = plan_gdp_tc(protect, b, basalt::core::cuda_malloc_bytes(b), loan, spare);
+                    expect(tp.mode != GdpTcMode::None, "a count the fit returned is placeable by the planner");
+                }
+            }
+        }
+    }
     expect_int(gdp_tc_choose_chunks(16384, 2, H, false), 0, "n != 3");
     expect_int(gdp_tc_choose_chunks(16384, N, 0, false), 0, "heads == 0");
 

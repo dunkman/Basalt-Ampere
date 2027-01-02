@@ -300,6 +300,7 @@ int main(int argc, char** argv) {
     uint32_t sentinel;
     std::memset(&sentinel, 0x7F, 4);
     // Ada sm_89's m16n8k32.e4m3 accumulates internally at ~13-bit mantissa (vs Blackwell's full 23-bit FP32).
+    // On sm_86 each 32 inputs are summed in FP16: at most about 1e-3 of the terms' magnitudes.
     const double ulp_adds = BASALT_CUDA_CC >= 100
         ? (32.0 + F / 32.0) * std::ldexp(1.0, -23)
         : 2e-3;

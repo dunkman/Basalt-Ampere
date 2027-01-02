@@ -79,8 +79,14 @@
       engine_args: run.engine_args || '',
       notes: run.notes || '',
       contributor: run.submitter || '',
+      hist: run.history === true, // an earlier version of a run file, from its git history (index built with --history)
+      hrank: run.history_rank || 0, // 0 = the current run of the set-up, 1 = the version just before it
+      setup: run.history_of || run.id || run.path || '',
+      hcommit: run.history_commit || '',
+      pin: run.pinned_id ? (o.idPrefix || 'community#') + run.pinned_id : '', // the id the current run keeps once a re-run replaces it
       path: run.path || '',
-      link: link && run.path ? link + run.path : '',
+      // an earlier version links to the file as it was at that commit
+      link: link && run.path ? (run.history_commit ? link.replace(/\/blob\/[^/]+\//, `/blob/${run.history_commit}/`) : link) + run.path : '',
       flags: run.engine_args || '',
       note: run.notes || '',
       section: '',

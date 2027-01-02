@@ -80,9 +80,13 @@ public:
     // NVFP4 values (k8v4) or NVFP4 keys and values
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}, {"k8v4", true}, {"nvfp4", true}}; }
     bool kv_resident_host() const override { return true; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link; --prompt-tight-staging: see
+    // --drafter: the MTP block or the pack's block drafter; --draft-vocab: the draft head's tokens; --diag-tensor-link: the tensor pair's link; --prompt-tight-staging: see
     // PromptPath::begin
-    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::drafter) {
+            o.drafter = value.text;
+            return true;
+        }
         if (row.id == model::Flag::draft_vocab) {
             draft_vocab_file() = value.text;
             return true;
@@ -111,8 +115,16 @@ public:
             basalt::log::error("basalt mistral5", "--kv-resident %lld: mistral5 supports 0 or host", (long long) o.kv_resident);
             return 2;
         }
-        // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
-        if (!o.spec_given) o.spec = 4;
+        if (o.drafter == "dmtp") {
+            basalt::log::error("basalt mistral5", "--drafter dmtp: mistral5 has mtp and dflash2");
+            return 2;
+        }
+        if (o.drafter == "dflash2" && o.gpu_mode == "tensor") {
+            basalt::log::error("basalt mistral5", "--drafter dflash2 is not supported with --gpu-mode tensor");
+            return 2;
+        }
+        // the MTP block drafts its depth of tokens after the anchor, the block drafter its whole block, unless --spec caps it
+        if (!o.spec_given) o.spec = o.drafter == "dflash2" ? kRows : 4;
         if (prompt_tight_staging())
             o.lossy.push_back({"--prompt-tight-staging", "--prompt-tight-staging reads long prompts in chunks where the default uses decode windows"});
         return std::nullopt;

@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/load/late_sizes_test.cpp - the sizes the start allocates after its expert cache, and the cache's
 // segments, computed from the geometry and the flags alone (late_bytes.hpp, ExpertCache::segments,
 // conversation_checkpoint_bytes): each equals what the allocator it stands for lays out (host only, no pack file).
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
@@ -10,10 +11,14 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
+#include "models/qwen4exp/load/own_read_room.hpp"
+#include "models/qwen4exp/load/pin_plan.hpp"
 #include "models/qwen4exp/load/split.hpp"
 #include "models/qwen4exp/load/tensor_budget.hpp"
+#include "models/qwen4exp/load/window_rows.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
@@ -145,7 +150,7 @@ int main() {
     check(same, "conversation_checkpoint_bytes(g, lo, hi) is the carved session's");
 
     // ---- the late terms: what the start holds at its floor counts the batch graphs as taken, within the budget
-    generate::LateAsk la;
+    generate::LateAsk la(Options{}, false);
     la.g = &g;
     la.n_vocab = 248320;
     la.k = g.n_expert_used;
@@ -181,6 +186,148 @@ int main() {
     check(fold_rows > 0 && generate::window_bytes(la, 32) == sized.windows + fold_rows,
           "the fold's pending rows in the windows' bytes");
     la.gdn_fold = false;
+
+    // ---- the solo windows' graphs: one a width, so windows past one glue tile add theirs to the room their rows take
+    const auto graphs = [&](int solo_rows, int rows, int slots = 1) {
+        la.solo_rows = solo_rows;
+        la.slots = slots;
+        return generate::late_bytes(la, rows, 0, false).solo_graphs;
+    };
+    namespace serve = models::qwen4exp::serve;
+    constexpr uint64_t set = serve::kSoloGraphBytes, wide = serve::kWideGraphBytes, past = serve::kWideSetBytes;
+    check(serve::solo_graph_bytes(8) == set && serve::solo_graph_bytes(9) == set + past + wide, "a set of wider windows takes more once");
+    for (const int slots : {1, 4})
+        check(graphs(8, 8, slots) == 2 * set && graphs(8, 32, slots) == 2 * set, "windows of one tile, beside a batch window of any rows");
+    check(graphs(32, 32) == 2 * set + past + 24 * wide && graphs(32, 16) == 2 * set + past + 8 * wide,
+          "one slot: its own wider widths, as far as the rows go; the home session's stay within a tile");
+    check(graphs(32, 32, 4) == 2 * (set + past + 24 * wide), "several slots: the home session's wider widths too");
+    // an ask takes the widths from the options: the cards' mode, the slots and the drafter that runs (a pack with a DMTP
+    // section runs it before its block)
+    const auto asked = [&](program::GpuMode mode, int slots, bool dmtp) {
+        Options o;
+        o.spec = 32;
+        o.batch = slots;
+        o.gpus.mode = mode;
+        core::ModelSources srcs;
+        srcs.dflash2.path = "pack";
+        srcs.mtp_dense.path = srcs.mtp_dense_index.path = srcs.mtp_experts.path = "pack";
+        if (dmtp) srcs.dmtp.path = "pack";
+        generate::LateAsk a(o, models::qwen4exp::cli::pack_drafter(o, srcs).block);
+        a.g = &g;
+        a.n_vocab = la.n_vocab;
+        a.k = la.k;
+        a.max_cells = la.max_cells;
+        a.serve = a.slot0_is_solo = true;
+        return generate::late_bytes(a, 32, 0, false).solo_graphs;
+    };
+    using program::GpuMode;
+    check(asked(GpuMode::One, 1, false) == 2 * set + past + 24 * wide && asked(GpuMode::Tensor, 1, false) == asked(GpuMode::One, 1, false),
+          "one slot: its wider widths, on one card and on a tensor pair");
+    check(asked(GpuMode::One, 2, false) == 2 * (set + past + 24 * wide), "two slots beside the block drafter: every width");
+    check(asked(GpuMode::One, 2, true) == 2 * (set + past + 8 * wide) && asked(GpuMode::Tensor, 2, false) == asked(GpuMode::One, 2, true),
+          "two slots with the DMTP drafter, or on a tensor pair: a segment's widths");
+    la.slot0_is_solo = false;
+    check(graphs(32, 32) == set + past + 24 * wide, "one session, one set");
+    bool room = true;
+    for (int rows : {8, 16, 24, 32})
+        room = room && generate::late_bytes(la, rows, 0, false).held() == generate::late_bytes(la, 0, 0, false).held() + generate::window_room(la, rows);
+    check(room, "window_room is what the rows add to the late terms");
+
+    // ---- rows nobody asked for: no expert that one glue tile keeps leaves by the end of the context
+    {
+        constexpr uint64_t MiB = 1ull << 20, experts = 17408 * MiB, kv = 900 * MiB;
+        Options o;
+        o.resident_cpu_experts = o.resident_pin = true;
+        const uint64_t running = sized.checkpoint, limit = (uint64_t) o.checkpoint_pool_mib << 20;
+        const uint64_t pool = generate::checkpoint_topup(0, running, limit, o.prompt_cache, o.batch) + running;
+        const uint64_t paged = 512 * MiB, past = models::qwen4exp::serve::kHomeSetPast;
+        const uint64_t later = kv + models::qwen4exp::serve::kGraphHeadroom + core::pin_mapping_bytes(experts + pool) + paged + past;
+        const auto taken = [&] { return (uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged, 0); };
+        check(o.prompt_cache > 0 && taken() == later,
+              "the K/V, the room its grows leave free, the locked memory's mapping and the graphs past their charge");
+        check((uint64_t) generate::room_after_rows(o, 0, true, experts, running, paged, 0) ==
+                  core::pin_mapping_bytes(experts + pool) + paged + past,
+              "a K/V backed at the start grows no more");
+        // the pool as the start locks it: the solo chain's blocks, then the slots' top-up at the start's own size
+        const uint64_t head = core::kRunningHeadBytes, chain = generate::checkpoint_blocks(running - head, {running - head}, limit, o.prompt_cache, 0).pinned;
+        const uint64_t locked = core::pin_mapping_bytes(experts + chain + generate::checkpoint_topup(chain, running, limit, o.prompt_cache, o.batch));
+        bool kept = chain > 0, seen[33] = {};
+        for (uint64_t avail = experts; avail < experts + 8192 * MiB; avail += 8 * MiB) {
+            const int rows = generate::auto_window_rows(1, 32, la.k, false, false, (int64_t) avail, (int64_t) experts,
+                                                        [&](int r) { return generate::window_room(la, r); }, 0, (int64_t) taken());
+            seen[rows] = true;
+            kept = kept && (rows == 8 || avail - (later - core::pin_mapping_bytes(experts + pool)) - locked - generate::window_room(la, rows) >= experts);
+        }
+        check(kept && seen[8] && seen[16] && seen[24] && seen[32], "every width is taken only with room for all of it");
+        // ---- and none takes the room a read of one chunk keeps for buffers of its own
+        {
+            constexpr int64_t reserve = (int64_t) (544 * MiB), own = (int64_t) (4096 * MiB), margin = generate::kOwnReadMargin;
+            check(generate::own_read_room(own - reserve - 1, own, reserve) == 0 && generate::own_read_room(1ll << 40, 0, reserve) == 0,
+                  "a read that lends at one tile's rows, or takes no buffers of its own, asks for no room");
+            check(generate::own_read_room(own - reserve, own, reserve) == own + margin - reserve,
+                  "a read that fits at one tile's rows keeps its buffers, their floor and the margin, the reserve aside");
+            check((uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged, (int64_t) later + 1) == later + 1 &&
+                      (uint64_t) generate::room_after_rows(o, kv, true, experts, running, paged, 1) == later,
+                  "the read's room and the later terms are not both taken: the larger counts");
+            const auto wb = [&](int r) { return (int64_t) generate::window_room(la, r); };
+            const auto rows_at = [&](int64_t left_tile, bool read) {   // `left_tile`: free beside every expert at one tile
+                const int64_t avail = (int64_t) experts + wb(8) + left_tile;
+                const int64_t ask = read ? generate::own_read_room(left_tile, own, reserve) : 0;
+                Options d;
+                d.prompt_cache = 0;
+                return generate::auto_window_rows(1, 32, la.k, false, false, avail, (int64_t) experts, wb, 0,
+                                                  generate::room_after_rows(d, 0, true, experts, 0, 0, ask));
+            };
+            const int64_t fits = own - reserve, home = (int64_t) models::qwen4exp::serve::kHomeSetPast;
+            check(rows_at(fits + wb(32) - wb(8) + margin - 1, true) < 32 && rows_at(fits + wb(32) - wb(8) + margin, true) == 32,
+                  "the widest rows need the read's room beside them");
+            check(rows_at(fits, true) == 8 && rows_at(fits, false) == 32,
+                  "where only one tile's rows leave the read its room, the rows stay one tile");
+            check(rows_at(fits - 1, true) == rows_at(fits - 1, false) && rows_at(home + wb(32) - wb(8), true) == 32,
+                  "where the read lends at any width, the rows are what they were");
+            Options given;
+            given.spec_given = true;
+            check(generate::room_after_rows(given, kv, true, experts, running, paged, own) == 0, "a given width keeps its rows");
+            // bare --prefill auto respects the one-card VRAM-resident cap (16K non-STQ, 32K STQ) even at large context
+            Options au;
+            au.prefill_auto = true;
+            au.prefill_auto_fit = true;
+            au.prefill_auto_max = 65536;
+            au.resident_cpu_experts = true;
+            au.max_context = 8192;
+            const int64_t cap_non_stq = generate::max_auto_prefill_chunk(1, true, false, 0);
+            const int64_t cap_stq = generate::max_auto_prefill_chunk(1, true, true, 0);
+            check(generate::one_chunk_tokens(au, 65536, cap_non_stq) == 16384,
+                  "bare auto clamps one_chunk_tokens to 16384 for non-STQ even at 64K context (and uses passed context)");
+            check(generate::one_chunk_tokens(au, 65536, cap_stq) == 32768,
+                  "bare auto clamps one_chunk_tokens to 32768 for STQ even at 64K context");
+            check(generate::one_chunk_tokens(au, 16669, cap_stq) == 16896,
+                  "short context rounds up to the 256-token grid below the auto cap");
+            au.prefill_auto_fit = false;   // explicit --prefill auto:65536
+            check(generate::one_chunk_tokens(au, 65536, cap_non_stq) == 65536,
+                  "explicit --prefill auto:N is not clamped by the bare-auto cap");
+            au.prefill_auto = false;
+            au.prefill_chunk = 12288;
+            check(generate::one_chunk_tokens(au, 65536, cap_non_stq) == 12288,
+                  "explicit --prefill N keeps its fixed chunk size");
+            // when a 32K chunk does not fit at one tile, fallback still protects 16K
+            constexpr int64_t own32k = (int64_t) (7600 * MiB), own16k = (int64_t) (4096 * MiB);
+            check(generate::own_read_room_with_fallback(own16k - reserve, own32k, own16k, reserve) == own16k + margin - reserve,
+                  "fallback protects 16K own buffers when 32K cannot fit at one tile");
+            check(generate::own_read_room_with_fallback(own32k - reserve, own32k, own16k, reserve) == own32k + margin - reserve,
+                  "when 32K fits at one tile, 32K room is kept rather than falling back");
+            check(generate::own_read_room_with_fallback(own16k - reserve - 1, own32k, own16k, reserve) == 0,
+                  "when neither 32K nor 16K fits at one tile, no room is asked");
+        }
+        o.resident_pin = false;
+        o.prompt_cache = 0;
+        check(taken() == kv + models::qwen4exp::serve::kGraphHeadroom + paged + past, "no locked memory, no mapping");
+        o.spec_given = true;
+        check(taken() == 0, "a given width asks for the room at the start alone");
+    }
+    la.one_card = false;
+    check(graphs(32, 32) == 0, "a layer split captures none");
+    la.one_card = true;
 
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
     const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;

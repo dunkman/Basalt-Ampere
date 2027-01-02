@@ -141,4 +141,24 @@ inline uint64_t own_headroom(int64_t slots, int64_t tokens, int64_t chunk) {
     return slots <= 1 && tokens <= chunk ? 128ull << 20 : 1ull << 30;
 }
 
+/// What a read's own buffers leave free.  A single chunk in the only slot of one card leaves `prompt_floor`'s solo
+/// floor: its KV is backed and nothing else grows while it runs.  Every other read keeps the reserve and `own_headroom`.
+inline uint64_t own_floor(int64_t reserve_mib, bool explicit_reserve, bool one_card, int64_t slots, int64_t tokens,
+                          int64_t chunk) {
+    if (one_card && slots <= 1 && tokens <= chunk) return prompt_floor(reserve_mib, explicit_reserve, true);
+    return ((uint64_t) (reserve_mib > 0 ? reserve_mib : 0) << 20) + own_headroom(slots, tokens, chunk);
+}
+
+/// The shallow ring's slots: the depth a read beside decoding slots streams at, and the one a single chunk's own buffers
+/// take where the full depth does not fit.
+inline constexpr int kOwnShallowRing = 64;
+
+/// How a read takes buffers of its own: at the full ring depth, at the shallow one, or not at all (it lends cache slots).
+/// `need_shallow` is 0 where the shallow ring is not the read's to take.
+enum class OwnFit { None, Full, Shallow };
+inline OwnFit own_fit(uint64_t free_bytes, uint64_t floor_bytes, uint64_t need_bytes, uint64_t need_shallow) {
+    if (own_buffers_fit(free_bytes, floor_bytes, need_bytes)) return OwnFit::Full;
+    return need_shallow > 0 && own_buffers_fit(free_bytes, floor_bytes, need_shallow) ? OwnFit::Shallow : OwnFit::None;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

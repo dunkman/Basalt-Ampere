@@ -52,6 +52,17 @@ python -m unittest discover -s serve/tests -t .         # server tests
 - Editing `docs/community/runs/**` requires `python3 tools/check_benchmarks.py --fix docs/community` (those files are pinned LF by `.gitattributes`).
 - `.github/workflows/` holds only `release.yml` (linux-x64 + windows-x64 `sm_86` archives from a tag): no PR build or test workflow, so local build + `ctest -L cpu` is the whole gate.
 
+## Upstream syncs
+
+A merge that takes upstream's side of a file both sides changed drops the fork's change with no conflict and no failing test. Upstream measures on cards with twice the memory, so a cost that only a nearly full `sm_86` card pays goes unseen there. Before a sync branch merges into `ampere-sm86`:
+
+- **Audit the merge.** `python3 tools/sync_audit.py <fork tip before the sync> <upstream revision> <sync branch>` lists every code file where lines the fork had added are gone (`--show PATH` prints them). Read each listed file and answer it in the sync PR: upstream carries the change, the change is restored, or it is dropped on purpose and why. An unanswered file blocks the merge. An empty list proves nothing: the audit compares only files both sides changed and skips comments, short lines and documents, and it cannot see code the fork relies on that upstream removed from what both sides started with, so the bench and the tests below still apply. A long list proves little too: where upstream split a file, the lines that moved count as lost until someone reads them.
+- **Bench the previous release against the sync branch** on an `sm_86` card, ABBA in one session: decode, and a 16K prompt read on a pack that leaves the card room and on one that nearly fills it. A drop beyond the run-to-run spread is an odd number: report it with its cause before the merge, not after the release.
+- **Run the tests locally**, `ctest --test-dir build` on the card and `-L cpu`: no PR workflow builds.
+- **Pin what the fork adds.** A fork-only change of behaviour lands with a test that fails, or no longer compiles, once the change is gone. The audit shows a lost line; only a test shows a lost behaviour.
+- **Offer upstream what is not Ampere-specific.** Once upstream carries a fix, a sync cannot lose it.
+- **Merge the sync with a merge commit.** Rebase and squash rewrite its commits and drop the record that upstream's are in: the next sync meets them again as new, and the audit starts from the wrong base.
+
 ## Rules
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md) in full, along with these agent-specific rules.
@@ -62,6 +73,6 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) in full, along with these agent-specif
 - **Read before answering.** Check the code, docs and existing results before stating a fact about Basalt.
 - **Prevent duplicate PRs and require evidence.** Before proposing or opening a PR, check open issues and PRs for the same work. Don’t claim ABBA or KLD validation is complete unless the underlying run evidence is available, verifiable, and tied to the candidate and baseline revisions.
 - **No amends, no force-pushes.** Always make new commits.
-- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
+- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits). An upstream sync is the exception: it takes a merge commit (see Upstream syncs).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**

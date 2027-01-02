@@ -1,0 +1,48 @@
+{
+  "submitter": "willypaz",
+  "date": "2027-01-01",
+  "commit": "223fe496f0",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x4",
+      "h2d_gbps": 6.7,
+      "sm_mhz": 1897,
+      "mem_mhz": 7301
+    },
+    {
+      "name": "RTX 3060",
+      "vram_gib": 12,
+      "power_w": 170,
+      "pcie": "4.0 x2",
+      "h2d_gbps": 3.2,
+      "sm_mhz": 1912,
+      "mem_mhz": 7301
+    }
+  ],
+  "ram_gib": 60,
+  "cpu": "AMD Ryzen 5 8500G w/ Radeon 740M Graphics, 6 cores",
+  "ram_gbps": 59.4,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2457.3,
+  "prefill_64k_tps": 4126.8,
+  "decode_tps": 204.5,
+  "decode_conv_tps": 123.7,
+  "decode_struct_tps": 265.1,
+  "decode_prose_tps": 110.4,
+  "accept_conv_pct": 58.1,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 50.8,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 66661 --kv int8",
+  "notes": "official NVFP4 pack, 2x RTX 3060 peer"
+}

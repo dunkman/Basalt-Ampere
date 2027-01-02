@@ -74,8 +74,9 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 }  // namespace
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
-    // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
-    if (req.sessions <= 1 && drafts == kMaxDrafts &&
+    // A single slot drafting kMaxDrafts or more (a block) verifies kSoloRows rows, room for a wide lookup, on one card, on a
+    // tensor pair and beside a peer alike.
+    if (req.sessions <= 1 && drafts >= kMaxDrafts &&
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor ||
          req.gpus.mode == program::GpuMode::Peer))
         return kSoloRows;
@@ -250,13 +251,15 @@ std::string read_draft_ids(int V, std::vector<int32_t>& ids, std::string& path, 
     return "";
 }
 
+uint64_t draft_rows_bytes(const Geometry& g, size_t ids) {
+    if (!ids) return 0;
+    const int64_t rows = draft_head_rows(g, ids);
+    return core::cuda_malloc_bytes(mx8_bytes(rows, g.n_embd)) + core::cuda_malloc_bytes((uint64_t) rows * 4) +
+           core::cuda_malloc_bytes((uint64_t) kDraftCtxRows * 4);
+}
+
 uint64_t draft_head_bytes(const Geometry& g, size_t ids) {
-    const int64_t rows = ids ? (int64_t) ids + kDraftCtxRows : (int64_t) g.n_vocab;
-    uint64_t sum = core::cuda_malloc_bytes(basalt::kernels::mx_screen_bytes((int) g.n_embd, rows));
-    if (ids)
-        sum += core::cuda_malloc_bytes(mx8_bytes(rows, g.n_embd)) + core::cuda_malloc_bytes((uint64_t) rows * 4) +
-               core::cuda_malloc_bytes((uint64_t) kDraftCtxRows * 4);
-    return sum;
+    return core::cuda_malloc_bytes(basalt::kernels::mx_screen_bytes((int) g.n_embd, draft_head_rows(g, ids))) + draft_rows_bytes(g, ids);
 }
 
 bool Mistral5Model::draft_vocab(std::string& err) {
@@ -301,7 +304,7 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
         draft_ctx_tp2(prompt, n, pick);
         return;
     }
-    if (!dctx_.on() || !head_screen_[0]) return;
+    if (!dctx_.on()) return;
     const std::lock_guard<std::mutex> lock(dctx_mu_);
     if (prompt) dctx_.prompt(prompt, n);
     if (pick >= 0) dctx_.note(pick);
@@ -315,7 +318,7 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
     cudaMemcpyAsync(dctx_ids_[0] + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
     kernels::gather_rows(head_[0].w, rb, dctx_ids_[0] + (at - dbase_), k, const_cast<uint8_t*>(dhead_[0].w) + at * rb, s);
-    basalt::kernels::mx_screen_pack_rows(dhead_[0].w, (int) head_[0].K, dhead_[0].rows, at, k, head_screen_[0], s);
+    if (head_screen_[0]) basalt::kernels::mx_screen_pack_rows(dhead_[0].w, (int) head_[0].K, dhead_[0].rows, at, k, head_screen_[0], s);
     cudaMemcpyAsync(dmap_[0] + at, dctx_ids_[0] + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
 
@@ -465,9 +468,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
     flags_ = req;
-    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
-    // (idea from #3131 by Amekn)
-    if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
+    // the MTP block's experts are the pack's last layer: without the block nothing reads them, so the tier leaves them out
+    // (idea from #3131 by Amekn). The block drafter, which drafts in its place, routes none
+    if (dflash_missing(req, pack_.file)) return {model::Status::Error, std::string("mistral5: ") + kNoDflash};
+    const bool dflash = dflash_runs(req);
+    const bool want_mtp = pack_.geo.mtp_layers > 0 && req.spec >= 2 && !dflash;
+    if (!want_mtp) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     const std::optional<KvFmt> kv = kv_named(req.kv.empty() ? "fp8" : req.kv);
     if (!kv) return {model::Status::Error, "mistral5: unsupported --kv '" + req.kv + "' (use fp8, int8, k8v4 or nvfp4)"};
@@ -523,7 +529,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     }
     // Pack all dense weights into one 256-byte-aligned arena to avoid per-tensor 2 MiB CUDA allocation rounding.
     {
-        const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
         std::string missing;
         dense_arena_bytes_ = dense_weight_bytes(pack_, want_mtp, missing);
         if (!missing.empty()) return fail(missing + " is missing");
@@ -571,7 +576,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
     }
     // the MTP block: drafts with --spec 2 or more
-    if (g.mtp_layers > 0 && req.spec >= 2) {
+    if (want_mtp) {
         MtpWeights& m = mtp_w_[0];
         const std::string b = "mtp.";
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
@@ -590,6 +595,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+    }
+    // the block drafter in its place: its weights now, its scratch once the draft head's rows are on the card (attach)
+    if (dflash) {
+        dflash_ = std::make_unique<Dflash>();
+        if (!dflash_->load(pack_, err) || !draft_vocab(err)) return fail(err);
+        drafts_ = std::min(req.spec - 1, dflash_->drafts());
+        weight_bytes_ += Dflash::weight_bytes(pack_);
     }
     for (const ExpertLayer& el : pack_.experts)
         if (el.mxfp4() &&
@@ -621,7 +633,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
+    Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
+    // the block drafter's scratch and a session's rings are allocated after the tier (attach), which keeps them free
+    const uint64_t dflash_work = dflash_ ? Dflash::work_bytes(dflash_->geo(), g, (int) draft_head().rows, std::max(sz.batch_rows, sz.verify_rows), sz.slots) : 0;
+    sz.need += dflash_work;
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
@@ -632,6 +647,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
                       kv_host_vmm_ ? " host-VMM" : "", (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0,
                       (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+    if (dflash_)
+        basalt::log::info("basalt mistral5", "block drafter: DFlash 2, windows of %d rows, %.2f GiB of weights, %.0f MiB of scratch and rings",
+                          drafts_ + 1, (double) Dflash::weight_bytes(pack_) / (double) kGiB, (double) dflash_work / (double) kMiB);
     const uint64_t reserved = (uint64_t) reserve.mib * kMiB;
     if (need + reserved > free_b)
         return {model::Status::Error, core::refuse_settings(models::context_room_refusal(want, need + reserved, reserved, free_b))};
@@ -654,7 +672,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       (double) weight_bytes_ / (double) kGiB, mx4 ? "MXFP4" : "GGUF", (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_name(kv_), mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_name(kv_), drafts_ ? ((dflash_ ? ", DFlash drafts " : ", MTP drafts ") + std::to_string(drafts_)).c_str() : "");
     return {};
 }
 
@@ -851,6 +869,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess || !zeroed) return {model::Status::Error, "mistral5: the verify head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    if (dflash_) {
+        const DflashTarget target{embedding(), &draft_head(), draft_map(), pack_.geo.n_vocab};
+        if (!dflash_->init(target, pack_.geo, std::max(batch_rows_, verify_rows_), slots_, err)) return {model::Status::Error, "mistral5: " + err};
+    }
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};

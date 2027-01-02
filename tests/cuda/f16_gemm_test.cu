@@ -195,7 +195,19 @@ void bench(int T, int N, int K) {
 
 int main(int argc, char** argv) {
     if (!f16::supported((const uint16_t*) 16, (const uint16_t*) 16, (const void*) 16, f16::Out::FP32, 16, 128, 2560, 128)) { std::printf("SKIPPED: not built for this card\n"); return 77; }
-    bool ok = accuracy(300, 384, 2560, 1, "plain");
+    int dev = 0, l2 = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+    const bool pref = f16::preferred();
+    std::printf("device %d: L2 %d KiB, f16::preferred()=%s\n", dev, l2 / 1024, pref ? "true" : "false");
+#if BASALT_CUDA_CC == 86
+    const bool expect_pref = l2 > 0 && l2 <= (3 << 20);
+#else
+    const bool expect_pref = true;
+#endif
+    bool ok = (pref == expect_pref);
+    if (!ok) std::printf("f16::preferred() mismatch: got %s, expected %s\n", pref ? "true" : "false", expect_pref ? "true" : "false");
+    ok = accuracy(300, 384, 2560, 1, "plain") && ok;
     ok = accuracy(130, 256, 6144, 1, "long K") && ok;
     ok = accuracy(257, 126, 2560, 40, "outlier columns") && ok;
     ok = accuracy(64, 126, 2560, 30000, "past FP16's range") && ok;

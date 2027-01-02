@@ -5,6 +5,7 @@
 #include "basalt/platform/clock.hpp"
 #include "../../../program/serve/state.hpp"
 #include "runtime_figures.hpp"
+#include "../cli/options.hpp"
 #include "basalt/adapter/apply.hpp"
 #include "basalt/model/adapter.hpp"
 #include "../../../program/cli/tokens.hpp"
@@ -441,6 +442,7 @@ private:
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts
+    bool warm_loan{};        // the start's first warm read lends, as a read of several chunks will: see warm_prompt_path
     // a solo request's fits before its prompt read leave their handoffs to the peer to that read: (peer slot, its
     // expert, the expert it takes), done by the split's loan of the slot or else before the first window
     bool peer_defer{};
@@ -716,9 +718,8 @@ private:
     basalt::model::Result solo_window(const Session& slot, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
-    bool wide_lookup() const {
-        return df_on && o.suffix_draft > 0 && o.gpus.mode == basalt::program::GpuMode::One && o.kv_disk.empty() && !o.kv_resident;
-    }
+    bool wide_lookup() const { return cli::wide_lookup(o, df_on); }
+    int lone_rows() const;   ///< the rows a lone sequence's next window may hold (lone_window_rows)
     bool solo_allowed() const {
         return !solo_off_ && !solo() && stages.empty() && (turns || (slots_running_ <= 1 && !read_others_));
     }

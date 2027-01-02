@@ -28,7 +28,9 @@ constexpr int V2_CSTR = 144;                                // bytes per routed 
 constexpr int V2_PF = 2;                                    // raw units into L2 ahead
 static_assert(V2_THREADS == V2_WR, "a thread per weight row for the L2 prefetches");
 constexpr int V2_SMEM_MAX = 99 * 1024;                      // dynamic shared memory a block may opt into
-// gate/up: d_w's factor on the super-block's d
+// the formats with a codebook: a unit is the whole 256-value super-block, gate/up and down alike
+__host__ __device__ constexpr bool v2_book(int t) { return grid_bytes(t) > 0; }
+// those and gate/up: d_w's factor on the super-block's d
 __host__ __device__ constexpr float v2_dsf(int t) {
     return t == T_IQ3_XXS ? 0.25f : (t == T_IQ3_S || t == T_IQ4_XS || t == T_Q4_K || t == T_Q8_0) ? 1.0f : 0.125f;
 }
@@ -36,18 +38,22 @@ template <int WT, bool GU> struct V2 {
     static constexpr bool SPLIT_SB = (WT == T_IQ4_XS || WT == T_Q4_K);
     static constexpr bool HALF_CHUNK = (WT == T_Q8_0);
     static constexpr bool HAS_MIN = (WT == T_Q4_K);
+    static constexpr bool BOOK = v2_book(WT);
     static constexpr int HDR_BYTES = WT == T_Q4_K ? 16 : WT == T_IQ4_XS ? 8 : 0;
     // max raw bytes per row transferred in one unit
     static constexpr int RB = SPLIT_SB ? (HDR_BYTES + 64)
                             : HALF_CHUNK ? 68
-                            : (GU ? block_bytes(WT) : (WT == T_Q2_0 ? 2 : 4) * 18);
-    static constexpr int CPR = (SPLIT_SB || HALF_CHUNK) ? 1 : (GU ? 2 : 1);   // chunks per unit (HALF_CHUNK uses 2 units/chunk)
+                            : (GU || BOOK ? block_bytes(WT) : (WT == T_Q2_0 ? 2 : 4) * 18);
+    static constexpr int CPR = (SPLIT_SB || HALF_CHUNK) ? 1 : (GU || BOOK ? 2 : 1);   // chunks per unit (HALF_CHUNK uses 2 units/chunk)
     // the raw copies' granularity: 16 bytes, or 4 where a unit and its offset within 16 would not fit a slot
     static constexpr int CG = RB + 14 <= 112 ? 16 : 4;
     // bytes per row of a raw buffer: >= RB + CG - 2 (the blobs are 2-byte aligned), a multiple of 16
     static constexpr int SLOT = WT == T_Q4_K ? 96 : (RB + CG - 2 <= 80 ? 80 : 112);
     static constexpr int NP = SLOT / CG;
-    static constexpr bool P16 = GU && per16(WT);            // a scale per 16 values: two m16n8k16 per sub-block
+    // the raw copies a thread issues in a row: 4-byte pieces go in a short loop, since all of a row's written out keep
+    // more addresses alive than there are registers, and the chunk loop then spills
+    static constexpr int CP_UNROLL = CG == 4 ? 4 : V2_WR * NP / V2_THREADS;
+    static constexpr bool P16 = per16(WT);                  // a scale per 16 values: two m16n8k16 per sub-block
     static constexpr int ACT_BYTES = V2_NR * V2_CSTR + (HAS_MIN ? 8 : 4) * V2_NR * 4;
     static constexpr int ACT_CP = HAS_MIN ? 16 : 12;        // 8x cp16 codes + 4x cp4 d_x (+ 4x cp4 s_x for Q4_K)
     static constexpr int OFF_RAW = 2 * ACT_BYTES;
@@ -57,7 +63,7 @@ template <int WT, bool GU> struct V2 {
     static constexpr int HDR_SMEM = V2_WR * HDR_BYTES;
     static constexpr int OFF_GRID = OFF_HDR + HDR_SMEM;
     // the codebook in shared memory when it fits, else read from global memory
-    static constexpr int GSM = GU && grid_bytes(WT) > 0 && OFF_GRID + grid_bytes(WT) + 16 <= V2_SMEM_MAX ? grid_bytes(WT) : 0;
+    static constexpr int GSM = BOOK && OFF_GRID + grid_bytes(WT) + 16 <= V2_SMEM_MAX ? grid_bytes(WT) : 0;
     static constexpr int OFF_MISC = OFF_GRID + GSM;
     static constexpr int SMEM = OFF_MISC + 16;
     static_assert(SLOT >= RB + CG - 2 && SLOT % 16 == 0 && SMEM <= V2_SMEM_MAX, "v2 layout");
@@ -79,7 +85,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2;
     const uint32_t t = lane & 3;
     [[maybe_unused]] const uint32_t* sgrid = nullptr;
-    if constexpr (GU && grid_bytes(WT) > 0) {
+    if constexpr (C::BOOK) {
         const uint32_t* gs = (const uint32_t*) grid_src<WT>();
         if constexpr (C::GSM > 0) {
             for (int i = tid; i < C::GSM / 4; i += V2_THREADS) ((uint32_t*) (smem + C::OFF_GRID))[i] = gs[i];
@@ -155,7 +161,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
         auto load_raw = [&](int u) {                            // unit u of every row into buffer u & 1
             const int dst = C::OFF_RAW + (u & 1) * C::RAWBUF;
             const int off = unit_off(u), len = unit_len(u);
-#pragma unroll
+#pragma unroll (C::CP_UNROLL)
             for (int k = 0; k < V2_WR * C::NP / V2_THREADS; ++k) {
                 const int idx = tid + k * V2_THREADS, r = idx / C::NP, p = idx - r * C::NP;
                 const uint8_t* a = row_ptr(blob, fb, r) + off;
@@ -209,7 +215,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
         uint32_t pr[2][2];                                      // the unit's rows in shared memory
         [[maybe_unused]] uint32_t hro[2][2];                    // SPLIT_SB: the super-block header offset
-        [[maybe_unused]] float dd[2][2];                        // gate/up: the super-block's d times v2_dsf
+        [[maybe_unused]] float dd[2][2];                        // codebooks and gate/up: the super-block's d times v2_dsf
         auto run_subblock = [&](int so, int c, int j) {
             // A fragments: {row g lo, row g + 8 lo, row g hi, row g + 8 hi}; per row d_w and -1.5 * 2^23 * d_w
             // (P16: dw / nm values 0-15, dw2 / nm2 values 16-31; HAS_MIN: dw2 is -dmin * m)
@@ -222,10 +228,10 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                 for (int hh = 0; hh < 2; ++hh) {
                     uint32_t lo, hi;
                     float d0, d1;
-                    const int ib = (GU || C::SPLIT_SB) ? 4 * (c & 1) + j : j;
+                    const int ib = (GU || C::BOOK || C::SPLIT_SB) ? 4 * (c & 1) + j : j;
                     const uint32_t qro = C::SPLIT_SB && ((c & 1) == 0) ? pr[i][hh] + C::HDR_BYTES : pr[i][hh];
                     v2_dec<WT>(smem, qro, C::SPLIT_SB ? hro[i][hh] : pr[i][hh], ib, t, sgrid, kv,
-                               (GU && !C::HAS_MIN && !C::HALF_CHUNK) ? dd[i][hh] : 0.0f, lo, hi, d0, d1);
+                               (C::BOOK || (GU && !C::HAS_MIN && !C::HALF_CHUNK)) ? dd[i][hh] : 0.0f, lo, hi, d0, d1);
                     a[i][hh] = lo;
                     a[i][2 + hh] = hi;
                     dw[i][hh] = d0;
@@ -359,7 +365,7 @@ v2_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* _
                                 if constexpr (GU && !C::HAS_MIN) {
                                     if ((c & 1) == 0) dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
                                 }
-                            } else if constexpr (GU) {
+                            } else if constexpr (GU || C::BOOK) {
                                 dd[i][hh] = half_at(lds16(smem, pr[i][hh])) * v2_dsf(WT);
                             }
                         }

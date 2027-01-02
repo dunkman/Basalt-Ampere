@@ -244,5 +244,134 @@ class ReleaseTagsTest(unittest.TestCase):
         self.assertEqual(rc, 2)
 
 
+def git(repo, *args):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, check=True, env=env).stdout.strip()
+
+
+class HistoryTest(unittest.TestCase):
+    TAGS = {SHA_A: ["v0.12.0-ampere.2"], SHA_B: ["v0.11.0-ampere.4"]}
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.repo = td.name
+        self.dir = os.path.join(self.repo, "docs", "community")
+        git(self.repo, "init", "-q")
+
+    def commit(self, *rows):
+        write_community_dir(self.dir, rows)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "runs")
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def row(self, commit, tps, version="0.12.0", **kw):
+        return dict(make_row(**kw), commit=commit, decode_conv_tps=tps, engine_version=version)
+
+    def index(self, tags=TAGS, git_dir=None):
+        problems, index = build_ampere_bench_index.build_index(self.dir, tags)
+        self.assertEqual(problems, [])
+        self.ok = build_ampere_bench_index.add_history(index, self.dir, git_dir or self.repo, tags)
+        return index
+
+    def test_last_version_of_each_earlier_release_newest_first(self):
+        self.commit(self.row(SHA_B[:10], 100.0, "0.11.0"))
+        rerun = self.commit(self.row(SHA_B[:10], 110.0, "0.11.0"))  # same release again: only this one is kept
+        second = self.commit(self.row(SHA_A[:10], 120.0))
+        self.commit(self.row("8ca7e09169", 130.0))
+        index = self.index()
+        self.assertIs(index["history"], True)
+        cur, h1, h2 = index["runs"]
+        self.assertNotIn("history", cur)
+        self.assertEqual(cur["pinned_id"], cur["id"] + "@0.12.0")
+        self.assertEqual([h["id"] for h in (h1, h2)], [cur["id"] + "@v0.12.0-ampere.2", cur["id"] + "@v0.11.0-ampere.4"])
+        self.assertEqual([h["history_rank"] for h in (h1, h2)], [1, 2])
+        self.assertEqual([h["history_commit"] for h in (h1, h2)], [second, rerun])
+        self.assertEqual([h["decode_conv_tps"] for h in (h1, h2)], [120.0, 110.0])
+        for h in (h1, h2):
+            self.assertIs(h["history"], True)
+            self.assertEqual((h["history_of"], h["path"]), (cur["id"], cur["path"]))
+
+    def test_rerun_on_the_current_release_is_not_an_earlier_version(self):
+        self.commit(self.row(SHA_A[:10], 100.0))
+        self.commit(self.row(SHA_A[:10], 101.0))
+        index = self.index()
+        self.assertEqual([e["decode_conv_tps"] for e in index["runs"]], [101.0])
+        self.assertIs(index["history"], True)
+
+    def test_without_tags_each_engine_version_counts_once(self):
+        self.commit(self.row(SHA_B[:10], 100.0, "0.11.0"))
+        self.commit(self.row(SHA_A[:10], 110.0))
+        self.commit(self.row("8ca7e09169", 120.0))
+        index = self.index(tags=None)
+        self.assertEqual([e["decode_conv_tps"] for e in index["runs"]], [120.0, 100.0])
+        self.assertTrue(index["runs"][1]["id"].endswith("@0.11.0"))
+
+    def test_deleted_and_broken_versions_are_skipped(self):
+        row = self.row(SHA_B[:10], 100.0, "0.11.0")
+        self.commit(row)
+        path = os.path.join(self.dir, "runs", check_benchmarks.run_path(row))
+        for broken in ("{not json", "[]", '{"decode_conv_tps": NaN}', '{"decode_conv_tps": 1e309, "commit": "a"}',
+                       '{"submitter": "\\ud800", "commit": "b"}'):
+            check_benchmarks.write_text(path, broken)
+            git(self.repo, "commit", "-qam", "broken")
+        os.remove(path)
+        git(self.repo, "commit", "-qam", "deleted")
+        self.commit(self.row(SHA_A[:10], 120.0))
+        index = self.index()
+        self.assertEqual([e["decode_conv_tps"] for e in index["runs"]], [120.0, 100.0])
+        build_ampere_bench_index.render_index(index).encode("utf-8")
+
+    def test_runs_keep_their_own_history_and_non_ascii_text(self):
+        self.commit(self.row(SHA_B[:10], 100.0, "0.11.0", submitter="alice"), self.row(SHA_B[:10], 200.0, "0.11.0", submitter="Zoë"))
+        self.commit(self.row(SHA_A[:10], 210.0, submitter="Zoë"))
+        index = self.index()
+        self.assertEqual([(e["submitter"], e["decode_conv_tps"]) for e in index["runs"] if e.get("history")], [("Zoë", 200.0)])
+
+    def test_git_dir_below_the_top_of_the_repository(self):
+        self.commit(self.row(SHA_B[:10], 100.0, "0.11.0"))
+        self.commit(self.row(SHA_A[:10], 120.0))
+        self.assertEqual(len(self.index(git_dir=os.path.join(self.repo, "docs"))["runs"]), 2)
+
+    def test_shallow_clone_warns(self):
+        self.commit(self.row(SHA_B[:10], 100.0, "0.11.0"))
+        self.commit(self.row(SHA_A[:10], 120.0))
+        clone = os.path.join(self.repo, "clone")
+        git(self.repo, "clone", "-q", "--depth", "1", "file://" + self.repo.replace(os.sep, "/"), clone)
+        self.dir = os.path.join(clone, "docs", "community")
+        with mock.patch("builtins.print") as out:
+            index = self.index(git_dir=clone)
+        self.assertIn("shallow clone", out.call_args[0][0])
+        self.assertEqual(len(index["runs"]), 1)
+
+    def test_no_repository_leaves_the_index_as_it_was(self):
+        write_community_dir(self.dir, [self.row(SHA_A[:10], 120.0)])
+        before = build_ampere_bench_index.build_index(self.dir, self.TAGS)[1]
+        with mock.patch("sys.stderr"):  # no commit yet: HEAD does not exist
+            index = self.index()
+        self.assertIs(self.ok, False)
+        self.assertEqual(index, before)
+
+    def test_main_check_roundtrip_and_repair_command(self):
+        self.commit(self.row(SHA_B[:10], 100.0, "0.11.0"))
+        self.commit(self.row(SHA_A[:10], 120.0))
+        out_path = os.path.join(self.repo, "index.json")
+        base = ["--dir", self.dir, "--out", out_path]
+        main = build_ampere_bench_index.main
+        self.assertEqual(main(base + ["--history", self.repo]), 0)
+        self.assertEqual(main(base + ["--history", self.repo, "--check"]), 0)
+        self.assertEqual(main(base), 0)  # without --history: only current runs
+        self.assertEqual(len(json.loads(check_benchmarks.read_text(out_path))["runs"]), 1)
+        with mock.patch("builtins.print") as out:
+            self.assertEqual(main(base + ["--history", self.repo, "--check"]), 1)
+        self.assertIn(f"--dir {self.dir} --history {self.repo} --out {out_path}", out.call_args[0][0])
+
+    def test_history_refused_with_reference_blackwell(self):
+        with mock.patch("sys.stderr"):
+            rc = build_ampere_bench_index.main(["--reference-blackwell", "x", "--history", ".", "--dry-run"])
+        self.assertEqual(rc, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -103,7 +103,7 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
 }
 
 // A double-precision reference of the whole grouped expert, for the down formats the real files carry (MXFP4,
-// IQ3_S) at their real shape: gate/up and IQ3_S down dequantized with the GPU dequantizer, MXFP4 down with its
+// the i-quants) at their real shapes: gate/up and i-quant down dequantized with the GPU dequantizer, MXFP4 down with its
 // host port (basalt::dequantize_mxfp4), the GPU MXFP4 dequantizer checked bitwise against it, the same
 // q8_1-rounded input activations the kernel quantized, the SwiGLU product and its q8_1 rounding (q8_1_store's
 // formula, as check_q8_1_finite pins it) redone on the host, all three dots accumulated in double.  Against

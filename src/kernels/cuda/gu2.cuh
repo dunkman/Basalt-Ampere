@@ -1,12 +1,12 @@
 // src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
-// IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp, and
+// IQ2_S, IQ3_XXS, IQ3_S) with n_embd 2048, 2560 or 5120, Q2_0 and IQ4_XS with 2560 or 5120, two rows a warp, and
 // the programmatic chain's launch helpers.  Its kernels are templates: a file that includes it compiles those it launches.
 //
 // Bitwise native_gu_multi_kernel's: each lane sums the calls k = lane, lane + 32, ... of a row in that order (fused
 // multiply-adds of the block scale product and the integer sum, as the contracted `s += apply`), then the same
 // warp_sum.  A warp takes two rows, so each activation load serves both.  At n_embd 2560 the 80 calls of a row
 // leave the third pass half idle: it runs row A's call on lanes 0..15 and row B's on lanes 16..31, and row B's
-// scale and sum go to lane - 16 by shuffle before its add.  At 5120 a row is five whole passes.  The weight side
+// scale and sum go to lane - 16 by shuffle before its add.  At 5120 a row is five whole passes, at 2048 two.  The weight side
 // differs only in how the same integers are made: the part's words are aligned 32-bit loads funnel-shifted to the
 // 2-byte block layout, the grid table is in shared memory for every format, and a sign byte's masks come from
 // prmt's sign-replicating mode instead of the SIMD compare and subtract.
@@ -326,7 +326,7 @@ __device__ __forceinline__ const uint32_t* table_grid() {
 }
 
 // rows r0, r0 + 1 (gate or up rows r of `dst`; row A at rowA, row B row_bytes after it) for the n <= NC entries
-// from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 80 or 160)
+// from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 64, 80 or 160)
 template<int TY, int NC, int KC>
 __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r, int e, int n,
                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
@@ -339,7 +339,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
     float sA[NC], sB[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
+    static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
 #pragma unroll
     for (int it = 0; it < KC / 32; ++it) {
         const int k = lane + 32 * it;
@@ -436,9 +436,16 @@ template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // At 5120 values, IQ2_XXS fits four blocks per SM at 64 registers
 // without spilling. The other formats need more registers, especially
-// IQ2_S and IQ3_S. Leave the shorter 2560-value rows unchanged.
+// IQ2_S and IQ3_S. 2048-value rows keep two blocks per SM in every
+// format; the 2560-value rows set no bound.
+// On sm_89 (an Ada second card) those bounds leave the 5120-value IQ1_S
+// and IQ2_XXS kernels too few registers and they spill; two blocks per
+// SM fit there. Every other architecture and format keeps its bound.
 template<int TG, int TU, int KC>
-inline constexpr int kGu2MinBlocks = KC != 160 || TG == 21 || TG == 22 ? 1
+inline constexpr int kGu2MinBlocks = KC == 64 ? 2 : KC != 160 || TG == 21 || TG == 22 ? 1
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+                                    : TG == TU && (TG == 16 || TG == 19) ? 2
+#endif
                                     : TG == 16 && TU == 16 ? 4 : 3;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.

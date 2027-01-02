@@ -108,7 +108,7 @@ unchanged:
   overflow-safe FP16 block-MMA accumulation with FP32 outer folding. Outputs preserve exact 32-bit row identity across
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
-  accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
+  accumulation; below sm_89 FP16 tensor cores, on sm_86 with FP16 sums per 32 inputs added in FP32) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
 
 Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),
@@ -157,7 +157,7 @@ two that brings the largest magnitude within E4M3's 448, each value divided by i
   MXFP8 weights on the tensor cores, each block's dot exact, the sums in fp32 in one fixed order (W8A8): a row's bits do
   not depend on the window's other rows. The MLP's SwiGLU is taken in fp32 and rounded to Q8_1 for the down projection.
 - **Prompt:** a product's input rows are rounded to MXFP8 (E4M3 codes, a power-of-two scale per 32 values) and multiplied
-  on the block-scaled FP8 tensor cores with FP32 accumulation. The SwiGLU is fused into the gate and up product, written
+  on the block-scaled FP8 tensor cores with FP32 accumulation (below sm_89 on the FP16 ones, on sm_86 with FP16 sums per 32 inputs added in FP32). The SwiGLU is fused into the gate and up product, written
   as fp16 and rounded to MXFP8 for the down projection.
 - **Quality suite:** Meta's BF16 checkpoint as an 8-bit pack, over the [suite above](#quality-suite) (417 conversations,
   322,164 assistant rows, `--kv int8`, `--spec 0`, decode): mean KLD 0.0084 +- 0.0002, top-1 97.19 +- 0.07%, PPL ratio

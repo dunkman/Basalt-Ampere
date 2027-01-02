@@ -1,4 +1,4 @@
-"""--drafter DIR --into PACK.basalt: a DFlash 2 block drafter joins a qwen4exp pack as the `dflash2` section.
+"""--drafter DIR --into PACK.basalt: a DFlash 2 block drafter joins a qwen4exp or mistral5 pack as the `dflash2` section.
 
 DIR holds the drafter's model.safetensors (a DFlash2DraftModel's BF16 tensors: fc, hidden_norm, norm, five layers with
 their two grouped convolutions, the candidate selector) and its config.json.  The section holds the tensors the engine
@@ -9,7 +9,8 @@ the convolutions' kernel projections, the selector's projection and the rest BF1
 drafts (each is verified exactly), so its rounding changes speed, never output.
 meta.dflash2 records each tensor's type, where it lies (offsets from the start of the section), and the settings the engine runs it by: the
 block width, the mask token, the target layers whose completed outputs it reads, the sliding window, the attention's
-causality and the selector's rank and candidates.  The embedding and the head are the target's.  No other section moves,
+causality and the selector's rank and candidates.  A mistral5 pack's target layers are readouts instead (check_readouts).
+The embedding and the head are the target's.  No other section moves,
 and --roll-back restores the pack bit for bit.
 """
 from __future__ import annotations
@@ -87,18 +88,23 @@ def stored_type(name: str, shape: list[int]) -> str:
     return "BF16"
 
 
-def nvfp4_fits(shape: list[int]) -> bool:
-    """A 2-D shape the NVFP4 planes run: rows a multiple of 128, K a multiple of 64 (nvfp4_planes.hpp's fits)."""
-    return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % 64 == 0
+# the K an NVFP4 product steps by: the planes' own, and the mistral5 engine's window products' (window_gemm.hpp's k_chunk;
+# their Q8_0 and BF16 step by 128)
+PLANES_K, WINDOW_PLANES_K = 64, 256
 
 
-def section_types(tensors: dict) -> dict[str, str]:
-    """Each tensor's stored type: the NVFP4 planes where a projection fits, else stored_type's Q8_0 or BF16.  A group
-    ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise; fc, o
-    and down are decided on their own."""
+def nvfp4_fits(shape: list[int], step: int = PLANES_K) -> bool:
+    """A 2-D shape the NVFP4 planes run: rows a multiple of 128 (nvfp4_planes.hpp's fits), K a multiple of `step`."""
+    return len(shape) == 2 and min(shape) > 0 and shape[0] % 128 == 0 and shape[1] % step == 0
+
+
+def section_types(tensors: dict, step: int = PLANES_K) -> dict[str, str]:
+    """Each tensor's stored type: the NVFP4 planes where a projection fits at `step`, else stored_type's Q8_0 or BF16.
+    A group ({q, k, v} and {gate, up}) takes the planes only when every member fits and falls back as a whole otherwise;
+    fc, o and down are decided on their own."""
     def one(name: str, shape: list[int]) -> str:
         kind = stored_type(name, shape)
-        return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape) else kind
+        return "NVFP4_PLANES" if kind == "Q8_0" and nvfp4_fits(shape, step) else kind
 
     types = {name: one(name, t["shape"]) for name, t in tensors.items()}
     groups = {}
@@ -132,11 +138,11 @@ def round_tensor(name: str, raw: np.ndarray, shape: list[int], kind: str | None 
     return S.q8_0(S._bf16_to_f32(raw).reshape(shape)), kind, None
 
 
-def write_section(path: Path, tensors: dict, out) -> None:
+def write_section(path: Path, tensors: dict, out, step: int = PLANES_K) -> None:
     """The section's bytes into `out` (a binary file), each tensor rounded (round_tensor, at the type section_types
     decided) at a 256-byte boundary; fills in each record's type, offset, bytes and scale."""
     data = np.memmap(path, dtype=np.uint8, mode="r")
-    types = section_types(tensors)
+    types = section_types(tensors, step)
     at = 0
     for name, t in tensors.items():
         raw = np.asarray(data[t["offset"]:t["offset"] + t["bytes"]]).view(np.uint16)
@@ -151,9 +157,42 @@ def write_section(path: Path, tensors: dict, out) -> None:
         at += len(blob)
 
 
-def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int, hc_mean: bool = False) -> dict:
+def check_readouts(dc: dict, targets: list[int], pattern: str) -> None:
+    """A Mistral 5 drafter's target layers against the pack's sublayer pattern.  The engine feeds it readouts: for a
+    target layer, the normed input that sublayer's mixer (M or *) reads, and for the pattern's length the final readout,
+    the row the head reads.  A drafter of another tap mode was trained on other rows."""
+    n = len(pattern)
+    if dc.get("tap_mode") != "readout":
+        die(f"dflash_config.tap_mode is {dc.get('tap_mode')!r}; the engine feeds a mistral5 drafter its readouts")
+    if not targets or any(not (t == n or 0 <= t < n and pattern[t] in "M*") for t in targets):
+        die(f"target layers {targets} are not mixers of the target's {n} sublayers or its final readout, {n}")
+
+
+def check_mistral5(cfg: dict, dc: dict, targets: list[int], vocab: int) -> None:
+    """The settings the mistral5 engine runs (dflash_load.cpp refuses the others at the start)."""
+    if any(b <= a for a, b in zip(targets, targets[1:])):
+        die(f"target layers {targets} do not ascend")
+    block, mask = int(dc.get("block_size") or cfg["block_size"]), int(dc["mask_token_id"])
+    heads, kv, hd = int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]), int(cfg["head_dim"])
+    rank, top = int(dc["selector_rank"]), int(dc["selector_top_k"])
+    wide, ff = int(cfg["hidden_size"]), int(cfg["intermediate_size"])
+    for ok, what in ((cfg.get("is_causal") is True, "a causal block"),
+                     (2 <= block <= 16, f"blocks of 2 to 16 rows, not {block}"),
+                     (0 <= mask < vocab, f"a mask token of the vocabulary, not {mask}"),
+                     (hd == 128 and kv > 0 and heads % kv == 0 and heads // kv <= 16,
+                      f"heads of 128, at most 16 to a KV head, not {heads} of {hd} over {kv}"),
+                     (wide % 128 == 0 and ff % 128 == 0, f"widths in 128s, not {wide} and an MLP of {ff}"),
+                     (0 < rank <= 1024 and rank % 32 == 0, f"a selector rank in 32s up to 1024, not {rank}"),
+                     (1 <= top <= 64, f"1 to 64 selector candidates, not {top}")):
+        if not ok:
+            die(f"the engine runs {what}")
+
+
+def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int, hc_mean: bool = False,
+                   readouts: str | None = None) -> dict:
     """meta.dflash2 for the drafter's file and config, checked against the target's widths.  `hc_mean`: it was trained on the
-    mean of a target layer's hyper-connection streams, which config.json does not say."""
+    mean of a target layer's hyper-connection streams, which config.json does not say.  `readouts`: the sublayer pattern
+    of a target whose drafter reads readouts (check_readouts) in place of layer outputs."""
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         die(f"{path.parent}: config.json is not a DFlash2DraftModel's")
     dc = cfg.get("dflash_config") or {}
@@ -180,7 +219,10 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         die("the engine runs sliding-window layers only")
     theta = rope_theta(cfg)
     targets = [int(x) for x in dc["target_layer_ids"]]
-    if not targets or any(not hc_mean <= t < n_layers - 1 for t in targets):   # layer 0 has no mean tap
+    if readouts is not None:
+        check_readouts(dc, targets, readouts)
+        check_mistral5(cfg, dc, targets, vocab)
+    elif not targets or any(not hc_mean <= t < n_layers - 1 for t in targets):   # layer 0 has no mean tap
         die(f"target layers {targets} do not fit the target's {n_layers} layers")
     head, base = read_header(path)
     tensors = {}
@@ -209,7 +251,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
 
 
 def add_dflash2(a, source_record=None) -> None:
-    """--drafter with --into: the drafter joins a qwen4exp pack that exists, whose other sections stay where and as they are."""
+    """--drafter with --into: the drafter joins a qwen4exp or mistral5 pack that exists, whose other sections stay where and as they are."""
     from model_file import ModelFile, append_section
     pack = Path(a.into)
     if not pack.is_file():
@@ -221,17 +263,21 @@ def add_dflash2(a, source_record=None) -> None:
     m = ModelFile(str(pack))
     meta = json.loads(m.read("meta"))
     kv = meta.get("gguf_kv") or {}
-    if kv.get("general.architecture") != "qwen4exp":
-        die(f"{pack} is no qwen4exp pack")
+    arch = kv.get("general.architecture")
+    if arch not in ("qwen4exp", "mistral5"):
+        die(f"{pack} is no qwen4exp or mistral5 pack")
     if SECTION in m.names() or meta.get("dflash2"):
         die(f"{pack} has a block drafter already")
-    vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
-    rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
-                         int(kv["qwen4exp.block_count"]), a.drafter_hc_mean)
+    readouts = kv["mistral5.layer_pattern"] if arch == "mistral5" else None
+    if readouts is not None and a.drafter_hc_mean:
+        die("--drafter-hc-mean goes with a qwen4exp pack")
+    vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get(arch + ".vocab_size", 0))
+    rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv[arch + ".embedding_length"]), vocab,
+                         int(kv[arch + ".block_count"]), a.drafter_hc_mean, readouts)
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:
-        write_section(src, rec["tensors"], tmp)
+        write_section(src, rec["tensors"], tmp, WINDOW_PLANES_K if arch == "mistral5" else PLANES_K)
         rec["bytes"] = tmp.tell()
         tmp.close()
         meta["dflash2"] = rec

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -250,7 +251,7 @@ uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens
         const uint64_t avail_pool = pool_free + m_.idle_kept_bytes(this);
         if (grow > avail_pool && (!have_idle || idle_pool > 0)) return grow - avail_pool;
     }
-    // Short prompts run through decode windows rather than PromptPath::begin().
+    // Short prompts use only the room there is, whichever way they run: they ask for none.
     if (prompt_tokens <= read_from()) return 0;
     if (have_idle && idle_vram == 0) return 0;
     core::ExpertTier* const t = m_.tier();
@@ -460,13 +461,15 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
     return {{m_.device(), held}};
 }
 
-// The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.
+// The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state or
+// the block drafter's rings, without which its drafts would start over from an empty context.
 // It is the state at the conversation's settled position: a save first moves the kept state on by the last window's
 // kept rows.
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     const size_t one = gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
-    return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    if (m_.tp2()) return 4 + 2 * one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    return one + (m_.dflash() ? sizeof(DflashSpan) + m_.dflash()->geo().ring_bytes() : 0);
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -483,11 +486,18 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 // The caller has settled the window or completed a whole prompt pass on this stream.
-void Session::running_view(core::RunningState& st) const {
+void Session::running_view(core::RunningState& st, bool marked) const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, conv});
-    if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+    st.regions.push_back({marked ? gs_win_ : gs_, gs_floats_ * 4});
+    st.regions.push_back({marked ? rec_in_ : gconv_, conv});
+    if (m_.mtp()) st.regions.push_back({marked ? tap_ : h_last_, (size_t) g_.n_embd * 4});
+    if (const Dflash* const df = m_.dflash()) {
+        // at the mark the rings are already past it, and a ring that wrapped has lost the rows before it: the state keeps none
+        const DflashSpan held = marked ? DflashSpan{mark_, mark_} : dfs_.span(win_pos_);
+        st.head.resize(sizeof held);
+        std::memcpy(st.head.data(), &held, sizeof held);
+        st.regions.push_back(df->rings(dfs_));
+    }
     st.stream = stream_;
     if (m_.tp2()) {
         st.head = {'T', 'P', '2', 1};
@@ -501,6 +511,11 @@ void Session::running_view(core::RunningState& st) const {
 
 model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
+    DflashSpan held;
+    if (m_.dflash() && head) std::memcpy(&held, head, sizeof held);
+    const bool drafter_held = dfs_.restored(held, pos);
+    if (m_.dflash() && !drafter_held)
+        return {model::Status::Error, "mistral5: the checkpoint's drafter context is not of its position"};
     if (pos > cells_valid_) return {model::Status::Error, "mistral5: restored checkpoint past valid cells"};
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};

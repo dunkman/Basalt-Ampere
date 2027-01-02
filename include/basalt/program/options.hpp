@@ -145,6 +145,15 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = model::flag_default::suffix_draft;
+    /// --suffix-draft on the command line: a model that runs lookup-only beside its drafter tells the flag apart from
+    /// its default (Muse Glimmer).
+    bool suffix_draft_given = false;
+    /// The n-gram pool lookup (--ngram-draft): the length of the context window hashed as the key (0 = off). It opens
+    /// the lookup window on its own (--spec N with --ngram-draft on; no --suffix-draft needed, and beside a drafter)
+    /// and proposes from a flat table of the n-gram windows of its history, competing with the suffix drafter through
+    /// the draft policy (basalt/spec/ngram_pool.hpp). Muse Glimmer: a positive value (like an explicit positive
+    /// --suffix-draft) replaces its drafter with lookup-only windows, and runs only with --serve.
+    int ngram_draft = model::flag_default::ngram_draft;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     /// Read by the models with an MTP; the serve INFO line reports it for every model.
     int mtp_max_t = model::flag_default::mtp_max_t;
@@ -154,6 +163,7 @@ struct CommonOptions {
     bool reproducible = false;
     std::string spec_oracle;
     int draft_experts = model::flag_default::draft_experts;   ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
+    std::string drafter;   ///< --drafter: which of the pack's drafters runs (empty: the model's default)
     int drafter_device = model::flag_default::diag_drafter_gpu;   ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks
     bool diag_tier_frozen = false;     ///< --diag-tier-frozen: the VRAM tier keeps what it holds

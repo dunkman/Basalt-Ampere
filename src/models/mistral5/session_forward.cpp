@@ -118,6 +118,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     win_inplace_ = rows == 1;
     win_conv_inplace_ = false;
     win_row0_ = 0;
+    win_taps_ = m_.next_taps_window();
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
     return check(err) && !ex->failed(err);
@@ -215,16 +216,31 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
+        const int cut = mark_rows_;
+        if (cut > 0) {   // the history at the mark, from the inputs before they are prepared in place
+            const size_t hist = (size_t) (s.conv - 1) * cc;
+            float* kept = rec_in_ + (size_t) b.state * hist;
+            cudaMemcpyAsync(kept, cst, hist * 4, cudaMemcpyDeviceToDevice, stream_);
+            gdp_conv_commit(w.proj, P, 0, kept, 1, cut, s, stream_);
+        }
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         if (scan_fork_ >= 0) experts_beside(w, rows);   // the recurrence is narrow: the routed experts fill the rest of the card
         void* tc_scr = prompt_ ? prompt_->gdp_tc_scratch() : nullptr;
         const size_t tc_bytes = tc_scr ? prompt_->gdp_tc_bytes() : 0;
-        const bool tc_used = tc_scr && gdp_scan_tc_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_, tc_scr, tc_bytes);
-        if (prompt_) prompt_->note_gdp_tc(tc_used);
-        if (!tc_used) {
-            gdp_gram(w.proj, P, ab, lab, rows, s, stream_);
-            gdp_scan_prompt(w.proj, P, ab, lab, st, st, rows, s, w.go, stream_);
+        const auto scan = [&](int r0, int n) {
+            const float* in = w.proj + (size_t) r0 * P;
+            float *rec = ab + (size_t) r0 * lab, *out = w.go + (size_t) r0 * s.out_cols();
+            const bool tc_used = tc_scr && gdp_scan_tc_prompt(in, P, rec, lab, st, st, n, s, out, stream_, tc_scr, tc_bytes);
+            if (prompt_) prompt_->note_gdp_tc(tc_used);
+            if (tc_used) return;
+            gdp_gram(in, P, rec, lab, n, s, stream_);
+            gdp_scan_prompt(in, P, rec, lab, st, st, n, s, out, stream_);
+        };
+        if (cut > 0) {
+            scan(0, cut);
+            cudaMemcpyAsync(gs_win_ + (size_t) b.state * sf, st, sf * 4, cudaMemcpyDeviceToDevice, stream_);
         }
+        if (cut < rows) scan(cut, rows - cut);
     }
     const bool chunk = w.prompt_rows(rows);
     const bool fp32_prompt = chunk && BASALT_CUDA_CC < 89;
@@ -657,6 +673,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     join_pending_ = false;
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
+    // The block drafter's: a window's rows (a batch window's too), or the prompt chunk's that its pass keeps.
+    const Taps taps = !window ? taps_ : m_.dflash() ? Taps{m_.dflash()->window_taps(), 0, rows} : Taps{};
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
@@ -782,6 +800,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         } else {
             step(attn, {}, 1);
         }
+        tap(taps, b.b.layer, w.xa, !attn.out);
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state, prompt_end);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
@@ -812,6 +831,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;
     step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+    tap(taps, (int) g_.pattern.size(), hn);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);

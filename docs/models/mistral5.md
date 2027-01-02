@@ -34,6 +34,15 @@ python3 tools/convert/convert.py \
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
+A DFlash 2 block drafter ([tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2))
+joins the pack as its `dflash2` section, 0.51 GiB ([model file](../model-file/mistral5.md#dflash-2-drafter)):
+
+```sh
+python3 tools/convert/convert.py --drafter Mistral-5-Nano-DFlash2 --into models/Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO
+```
+
+A start drafts with it under `--drafter dflash2`; without the flag the MTP block drafts.
+
 ## Architecture
 
 The `mistral5` architecture (code in `src/models/mistral5`):
@@ -55,7 +64,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own, the same head; it chains up to three drafts. With `--drafter dflash2` the pack's DFlash 2 block
+  drafter takes its place on one card or beside a peer: a block of 16 rows (the anchor and 15 drafts) scored by the draft
+  head, the MTP block and its expert layer not loaded. Several slots' blocks run side by side, each slot with rings of its own
+  (10 MiB). A saved state carries them, so a conversation read back from the cache drafts on as before. Tensor mode
+  refuses it.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -77,7 +90,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
-  both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
+  both end together. Where the card has no room for the read's buffers beside a staging of two halves of 128 experts, halves of
+  64 are tried before the read is left to a pass. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
   off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. A pass's copies count at the
   link time measured at the start, and what a timed pass took over that. Until a read was routed the engine has only a
@@ -89,6 +103,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   A layer the driver did not page-lock is routed too, its copies timed by themselves. What the driver still backs is asked first: where
   that is less than the routed reads page-lock at the start, or a driver that refused a layer does not tell, the reads stay passes. The
   log gives the reason whenever they do.
+  A read of 320 rows or fewer that would be a routed one does not wait for the decode windows either: it runs as a chunk above 900 rows
+  times the share of the experts on the card, at least 64 rows, as the windows slow down with every expert the card lacks. It stays in
+  windows while other slots decode, whose expert copies it would borrow, behind a longer read whose buffers are still open, and after
+  a short read found no room for its buffers, until a longer read that is not in slices finds room.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
   hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); below
@@ -101,8 +119,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   in slices of up to 64, and a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is
   copied once and multiplied for all the chunks' rows in one product, then every chunk merges its own. The plan is the one
   with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
-  A card that starts without room for two layers' staging reads up to 1,024 rows as windows then: a sweep over the experts costs more.
-- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
+  A read of up to 1,024 rows is never sliced, as a sweep over the experts costs more than its windows: it runs routed where that
+  fits, else as windows.
+- **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens or more verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the
   rows beside it: drafting gives plain decoding's tokens. Where the fused greedy pick cannot run (a device
@@ -296,7 +315,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
+  and not loaded. With one slot and three drafts or more, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
   a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
@@ -305,6 +324,10 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
   copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
   grammars keep the ordinary window.
+  With `--drafter dflash2` the default is 16, its whole block; with one slot greedy lookup goes past it as above, and
+  `--gpu-plan` and the start's `block drafter` line count its memory.
+- `--drafter mtp|dflash2`: the MTP block (default) or the pack's DFlash 2 drafter, which takes longer drafts of text that is
+  easy to foresee (code, tables, edits) and fewer of free text.
 - `--kv fp8|int8|k8v4|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).

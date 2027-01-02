@@ -9,6 +9,7 @@
 // warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
 // variants (mx_mmvq_stage, mx_mmvq_cpasync_stage, pair, grouped, rows) replay the exact same tree, so every output is
 // bitwise identical across warp counts, row block sizes, load widths, and column counts.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -945,8 +946,9 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
     }
 #define RELU2_GO(CT, WPB) launch_pdl(mx_mmvq_relu2_q8_1_kernel<CT, WPB, 1>, dim3((unsigned) (n_out / 32)), \
                                      dim3(64 * WPB), 0, s, w, x, q, n_in, n_out, ncols, cap)
-    // two 16-row groups of 16 warps (8 below 96 blocks of K)
-    if (n_in / 32 >= 96) { if (ncols <= 8) RELU2_GO(1, 16); else RELU2_GO(2, 16); }
+    // two 16-row groups of 16 warps (8 below 96 blocks of K, and on sm_86 for two column tiles: 1024 threads leave each too
+    // few registers for them)
+    if (n_in / 32 >= 96 && (ncols <= 8 || core::kCudaCC != 86)) { if (ncols <= 8) RELU2_GO(1, 16); else RELU2_GO(2, 16); }
     else { if (ncols <= 8) RELU2_GO(1, 8); else RELU2_GO(2, 8); }
 #undef RELU2_GO
     const cudaError_t e = cudaGetLastError();

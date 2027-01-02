@@ -3,6 +3,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 #include "sm_count_cache.hpp"
+#include "warp_halve.cuh"
 
 #include <cuda_runtime.h>
 #include <limits>
@@ -53,16 +54,7 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
     for (int off = 16; off >= P; off >>= 1)
 #pragma unroll
         for (int i = 0; i < P; ++i) a[i] += __shfl_xor_sync(0xffffffffu, a[i], off, 32);
-#pragma unroll
-    for (int half = P / 2; half >= 1; half >>= 1) {
-        const bool up = (lane & half) != 0;
-#pragma unroll
-        for (int i = 0; i < half; ++i) {
-            const float mine = up ? a[i + half] : a[i];
-            const float other = up ? a[i] : a[i + half];
-            a[i] = mine + __shfl_xor_sync(0xffffffffu, other, half, 32);
-        }
-    }
+    warp_halve<P / 2, P / 2>(a, lane);
     return a[0];
 }
 
@@ -210,21 +202,8 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
 template <int P>
 __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
     static_assert(P >= 1 && P <= 32 && (P & (P - 1)) == 0, "a power of two up to 32");
-    int o = 16;
-#pragma unroll
-    for (int m = P; m > 1; m >>= 1, o >>= 1) {
-        const bool upper = (lane & o) != 0;
-#pragma unroll
-        for (int i = 0; i < m / 2; ++i) {
-            const float send = upper ? v[i] : v[i + m / 2];
-            const float keep = upper ? v[i + m / 2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-        }
-    }
-    float x = v[0];
-#pragma unroll
-    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
-    return x;
+    warp_halve<P / 2, 16>(v, lane);
+    return v[0];
 }
 
 // bf16_f32_mmvf_multi_kernel<256, 8, *> for n_in == 2048 (four pairs a thread), bit for bit: a block keeps its tile's

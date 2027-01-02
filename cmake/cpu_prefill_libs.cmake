@@ -13,13 +13,14 @@
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests.
 # speculation components that need no GPU.
-add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/fields.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/draft_vocab.cpp)
+add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/ngram_pool.cpp src/spec/fields.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/draft_vocab.cpp)
 target_include_directories(spec PUBLIC include)
 target_link_libraries(spec PUBLIC platform)
 if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp
     tests/spec/suffix_drafter_test.cpp
+    tests/spec/ngram_pool_test.cpp
     tests/spec/controller_test.cpp
     tests/spec/draft_policy_test.cpp)
   target_link_libraries(spec_tests PRIVATE spec)
@@ -287,7 +288,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME i8_gemm_epilogue_test COMMAND i8_gemm_epilogue_test)
   set_tests_properties(i8_gemm_epilogue_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
-# the wide FP16 products of a prompt with FP16 accumulators (kernels for sm_89 only)
+# the wide FP16 products of a prompt with FP16 accumulators (kernels for sm_86 and sm_89)
 add_library(prefill_f16 STATIC src/prefill/f16_gemm.cu)
 target_include_directories(prefill_f16 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_f16 PUBLIC ${_gpu_runtime_target})

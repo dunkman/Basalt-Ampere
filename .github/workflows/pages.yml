@@ -30,6 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          fetch-depth: 0  # --history reads the earlier versions of the run files
           persist-credentials: false
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
@@ -40,7 +41,7 @@ jobs:
         run: |
           mkdir -p docs/ampere-community/runs docs/ampere-community/ada-ref/runs
           python3 tools/check_benchmarks.py docs/ampere-community
-          python3 tools/build_ampere_bench_index.py --dir docs/ampere-community --out docs/ampere-community/index.json --release-tags origin
+          python3 tools/build_ampere_bench_index.py --dir docs/ampere-community --out docs/ampere-community/index.json --release-tags origin --history .
           python3 tools/check_benchmarks.py docs/ampere-community/ada-ref
           python3 tools/build_ampere_bench_index.py --dir docs/ampere-community/ada-ref --out docs/ampere-community/ada-index.json
           python3 tools/build_ampere_bench_index.py --reference-blackwell docs/community --ampere-dir docs/ampere-community --out docs/ampere-community/blackwell-index.json

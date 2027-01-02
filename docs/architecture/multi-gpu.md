@@ -212,8 +212,10 @@ Model-specific peer behaviour worth knowing when extending:
   state on its card.
 - **Muse Glimmer** split: each card runs its layers after the preceding card's CUDA event. The fp32 residual and bf16
   attention input cross in mapped page-locked memory. A final graph on the main card handles the head and any returning
-  drafter taps. On a two-card multi-slot start, decode overlaps two microbatches across the cards (`batch_stage0` /
-  `batch_stage1`) when drafted or past half a batch window. For a two-card NVFP4 text prompt, the main card can start
+  drafter taps. On a two-card multi-slot start, decode can overlap two microbatches across the cards (`batch_stage0` /
+  `batch_stage1`) when drafted or past half a batch window, or run serial windows, whichever the rounds measured faster
+  (`PipelinePolicy`: Muse Glimmer with 2 to 15 running slots, without `--reproducible`; else the overlap).
+  For a two-card NVFP4 text prompt, the main card can start
   the next chunk once the second has taken the current input if no draft can reach the chunk or if the second card
   has room to hold its taps.
   A stop drains the started chunk and reports the completed rows.

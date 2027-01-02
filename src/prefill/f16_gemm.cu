@@ -7,11 +7,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <mutex>
 
 namespace basalt::prefill::f16 {
-#if BASALT_CUDA_CC == 89
+#if BASALT_CUDA_CC == 86 || BASALT_CUDA_CC == 89
 namespace {
 
 // A block: Bt tokens x kBr rows of W over the whole K in steps of kBk, two cp.async stages; a warp 64 tokens x 64 rows.
@@ -217,14 +218,29 @@ void launch_tile(Args p, cudaStream_t s) {
     gemm_kernel<Bf16, Force32, kBt><<<(unsigned) (p.tok_tiles * p.row_tiles), threads_of(kBt), smem_of(kBt), s>>>(p);
 }
 int sm_count() {
-    static const int sms = [] {
-        int d = 0, v = 0;
-        cudaGetDevice(&d);
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d);
-        return std::max(v, 1);
-    }();
-    return sms;
+    static std::atomic<int> cache[64];
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) return 1;
+    int v = cache[d].load(std::memory_order_relaxed);
+    if (v == 0) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) != cudaSuccess || v <= 0) v = 1;
+        cache[d].store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
+#if BASALT_CUDA_CC == 86
+int device_l2_bytes() {
+    static std::atomic<int> cache[64];   // 0 = unqueried, -1 = query failed
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) return -1;
+    int v = cache[d].load(std::memory_order_relaxed);
+    if (v == 0) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrL2CacheSize, d) != cudaSuccess || v <= 0) v = -1;
+        cache[d].store(v, std::memory_order_relaxed);
+    }
+    return v;
+}
+#endif
 template <bool Bf16, bool Force32>
 void launch(const Args& p, cudaStream_t s) {
     const int sms = sm_count();
@@ -236,6 +252,16 @@ void launch(const Args& p, cudaStream_t s) {
 
 }  // namespace
 
+bool preferred() {
+#if BASALT_CUDA_CC == 86
+    // sm_86 takes this kernel by the card's L2 size: up to 3 MiB, and cuBLAS above it
+    const int l2 = device_l2_bytes();
+    return l2 > 0 && l2 <= (3 << 20);
+#else
+    return true;
+#endif
+}
+
 bool supported(const uint16_t* X, const uint16_t* W, const void* Y, Out out, int64_t T, int64_t N, int64_t K, int64_t ldy) {
     const uintptr_t pair = out == Out::BF16 ? 3 : 7;   // the stores write two values at once
     return T > 0 && N > 0 && N % 2 == 0 && ldy % 2 == 0 && K >= kBk && K % kBk == 0 &&
@@ -243,6 +269,7 @@ bool supported(const uint16_t* X, const uint16_t* W, const void* Y, Out out, int
 }
 
 void warm() {
+    if (!preferred()) return;
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, gemm_kernel<false, false, 256>);
     (void) cudaGetLastError();
@@ -260,11 +287,12 @@ void gemm(const uint16_t* X, const uint16_t* W, void* Y, Out out, int64_t T, int
     }
 }
 
-#else   // built for sm_89 only: sm_90 and later add FP32 as fast, and sm_80/sm_86 use cuBLAS
+#else   // built for sm_86 and sm_89 only: sm_90 and later add FP32 as fast, and sm_80 uses cuBLAS
+bool preferred() { return false; }
 bool supported(const uint16_t*, const uint16_t*, const void*, Out, int64_t, int64_t, int64_t, int64_t) { return false; }
 void warm() {}
 void gemm(const uint16_t*, const uint16_t*, void*, Out, int64_t, int64_t, int64_t, int64_t, void*, bool) {
-    basalt::log::error("basalt", "prefill f16 gemm: built for sm_89 only");
+    basalt::log::error("basalt", "prefill f16 gemm: built for sm_86 and sm_89 only");
     std::exit(1);
 }
 #endif

@@ -91,9 +91,15 @@ void omit_spare_pool(std::vector<core::ConversationKv>& cells, int64_t positions
     }
 }
 
-int probe_drafts(model::ModelSession& s, int32_t anchor, int64_t pos, int64_t vocab) {
+struct Drafts {
+    std::vector<int32_t> ids;
+    std::vector<float> conf;
+    bool operator==(const Drafts&) const = default;
+};
+
+Drafts probe_drafts(model::ModelSession& s, int32_t anchor, int64_t pos, int64_t vocab) {
     const int want = s.max_window() - 1;
-    if (want <= 0) return 0;
+    if (want <= 0) return {};
     std::vector<int32_t> ids((size_t) want);
     std::vector<float> conf((size_t) want);
     int n = 0;
@@ -103,7 +109,9 @@ int probe_drafts(model::ModelSession& s, int32_t anchor, int64_t pos, int64_t vo
     for (int i = 0; i < n; ++i)
         require(ids[(size_t) i] >= 0 && ids[(size_t) i] < vocab && std::isfinite(conf[(size_t) i]),
                 "invalid restored draft token or confidence");
-    return n;
+    ids.resize((size_t) n);
+    conf.resize((size_t) n);
+    return {ids, conf};
 }
 
 class ForeignSession final : public model::ModelSession {
@@ -112,7 +120,9 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest&) override { return {model::Status::Refused, "foreign owner"}; }
 };
 
-void exercise(model::Started& started, int n, bool image, bool drafts, int64_t context) {
+// `same_drafts`: the drafter's own context belongs to the checkpoint, so a restored session has to propose what the session
+// that saved it did. Without it the drafts are only held to be valid.
+void exercise(model::Started& started, int n, bool image, bool drafts, bool same_drafts, int64_t context) {
     auto& src = *started.sessions[0];
     auto& dst = *started.sessions[1];
     const auto& desc = started.model->desc();
@@ -132,6 +142,9 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
     }
     require(src.set_history(ids.data(), n), "set source history");
     const auto checkpoint = save(src, n);
+    // Before the cells are saved: an MTP block writes the last row's cell when it drafts behind it.
+    const Drafts proposed = same_drafts ? probe_drafts(src, 0, n, desc.n_vocab) : Drafts{};
+    require(!same_drafts || !proposed.ids.empty(), "the named drafter proposed nothing after the prompt");
     std::vector<core::ConversationKv> source_cells, copied_cells;
     require(src.save_cells(source_cells, n), "save source cells at checkpoint");
     read(dst, std::vector<int32_t>(29, (int32_t) (desc.n_vocab - 1)));
@@ -175,6 +188,8 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
     restore(dst, checkpoint, ids);
     require(save(dst, n) == checkpoint, "earlier copied checkpoint bytes differ");
     restore(src, checkpoint, ids);
+    for (auto* s : {&src, &dst})
+        require(!same_drafts || probe_drafts(*s, 0, n, desc.n_vocab) == proposed, "a restored session drafts from another context");
     double max_logprob_delta = 0;
     std::string err;
     int32_t token = 0;
@@ -182,7 +197,7 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
     const auto before_row = [&](model::ModelSession& s, int32_t anchor, int64_t at, std::string& e) -> bool {
         if (!drafts) return true;
         try {
-            made[&s == &dst ? 1 : 0] += probe_drafts(s, anchor, at, desc.n_vocab);
+            made[&s == &dst ? 1 : 0] += (int) probe_drafts(s, anchor, at, desc.n_vocab).ids.size();
             return true;
         } catch (const std::exception& ex) {
             e = ex.what();
@@ -218,14 +233,15 @@ void exercise(model::Started& started, int n, bool image, bool drafts, int64_t c
     require(max_logprob_delta == 0, "copied log probabilities differ");
     std::printf("PASS %s positions=%d image=%d: checkpoint and cells identical; 25 greedy/logit rows and batch continuation identical; max |d_logprob|=%.17g (full log-softmax reference)\n",
                 desc.arch.c_str(), n, (int) image, max_logprob_delta);
+    if (same_drafts) std::printf("PASS %s positions=%d: %zu drafts and their chances identical after a restore\n", desc.arch.c_str(), n, proposed.ids.size());
 }
 
 int run(int argc, char** argv) {
     if (argc < 2) {
-        std::printf("SKIP: supply PACK [TOKENS=8193] [KV=default] [SPEC=0] [MODE=one] [CARDS=1] [IMAGE=0]\n");
+        std::printf("SKIP: supply PACK [TOKENS=8193] [KV=default] [SPEC=0] [MODE=one] [CARDS=1] [IMAGE=0] [DRAFTER=default]\n");
         return 77;
     }
-    require(argc <= 8, "too many arguments");
+    require(argc <= 9, "too many arguments");
     const int tokens = argc > 2 ? number(argv[2], 33, 1 << 20) : 8193;
     const int spec = argc > 4 ? number(argv[4], 0, 32) : 0;
     const std::string mode = argc > 5 ? argv[5] : "one";
@@ -254,6 +270,8 @@ int run(int argc, char** argv) {
     request.profile_dir = BASALT_TEST_PROFILE_DIR;
     request.diag_tier_frozen = true;
     if (argc > 3 && std::string(argv[3]) != "default") request.kv = argv[3];
+    if (argc > 8 && std::string(argv[8]) != "default") request.drafter = argv[8];
+    const bool same_drafts = spec > 1 && !request.drafter.empty();
     require(program::parse_gpu_mode(mode == "one" ? "" : mode, request.gpus.mode, err), err);
     program::GpuChoice choice;
     choice.mode = request.gpus.mode;
@@ -283,8 +301,8 @@ int run(int argc, char** argv) {
     require(started.sessions.size() >= 2, "this adapter's start provides one session; run its model-specific copy test");
     for (auto& session : started.sessions) require(session->prepare(), "prepare session");
     if (spec > 1) require(started.sessions[0]->max_window() > 1, "this start has no requested drafter");
-    exercise(started, 33, false, spec > 1, request.max_context);
-    exercise(started, tokens, image, spec > 1, request.max_context);
+    exercise(started, 33, false, spec > 1, same_drafts, request.max_context);
+    exercise(started, tokens, image, spec > 1, same_drafts, request.max_context);
     return 0;
 }
 

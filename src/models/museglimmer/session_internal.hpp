@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/adapter/apply.hpp"
+#include "basalt/core/cell_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_map.hpp"
@@ -104,6 +105,7 @@ struct Shared {
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
+    bool pipe_rounds = true;                                             // [split] the rounds overlap two microbatches
     std::vector<void*> bufs;
     enum class Role { Main, Side, Later };   // the main window, its side prefill or a split's later card
     ~Shared();
@@ -151,18 +153,22 @@ public:
     /// From one_row_slots() running slots a round takes one row a slot, no drafts.
     int round_rows(int slots) const override {
         if (slots >= one_row_slots()) return slots;
-        return batch_stage0_capable() ? 2 * batch_rows() : batch_rows();
+        return pipelined_rounds() ? 2 * batch_rows() : batch_rows();
     }
     /// A batch window of one row a slot from one_row_slots() slots drafts nothing after it.
     bool no_context(const model::BatchView& v) const { return v.n >= one_row_slots() && v.w.rows == v.n; }
     /// Two to kFullWindowSlots running slots each draft and verify their whole window's share of the rows.
     bool full_draft_windows(int slots) const override {
-        const int lim = batch_stage0_capable() ? 2 * kFullWindowSlots : kFullWindowSlots;
+        const int lim = pipelined_rounds() ? 2 * kFullWindowSlots : kFullWindowSlots;
         return slots >= 2 && slots <= lim;
     }
     bool split_pipeline_worthwhile(int n_slots, int total_rows) const override {
         return total_rows > n_slots || total_rows > batch_rows() / 2;
     }
+    /// Below kOneRowSlots: from there a serial round of one row a slot would leave the drafter without its context.
+    bool split_pipeline_measured(int slots) const override { return slots < kOneRowSlots; }
+    void set_split_pipeline_rounds(bool on) override { sh_->pipe_rounds = on; }
+    bool pipelined_rounds() const { return batch_stage0_capable() && sh_->pipe_rounds; }
     static constexpr int kFullWindowSlots = 3;
 
 protected:
@@ -224,8 +230,10 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     int max_verify_window() const override { return kRows; }
-    // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
-    int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    // a window's rows verify drafts once the model holds a drafter or prompt lookup can fill them (--spec N: N rows a window, at most kRows)
+    int max_window() const override {
+        return m_.has_drafter() || m_.flags().spec >= 2 ? std::clamp(m_.flags().spec, 1, kRows) : 1;
+    }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
     // A short series can displace a longer exact copy or a full block of neural drafts.
     bool full_series_only() const override { return m_.cut().split(); }
@@ -260,6 +268,10 @@ public:
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }
     size_t cells_bytes(int64_t positions) const override;
+    // ZHA needs summary buffers in addition to the positional cells.
+    bool copies_cells() const override { return !g_.hierarchical; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     bool reuses_restored_cells() const override {
         return alone() && !m_.cut().split() && m_.kv_type() == KvType::I8 &&
                m_.kv_host_vmm() && !m_.flags().kv_host_vmm_auto;
@@ -404,10 +416,13 @@ private:
     int64_t restored_tokens_ = 0;
     void keep_before(int64_t pos) { restored_tokens_ = std::clamp(pos, int64_t{0}, restored_tokens_); }
     int64_t reusable_prefix(int64_t positions, const core::ConversationKvReuse& reuse) const;
+    bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
     model::Result save_global(std::vector<core::ConversationKv>& kv, int64_t positions,
                               core::ConversationKvReuse* reuse, size_t* reused_bytes);
 
     std::vector<int32_t> hist_;
+    int64_t cells_valid_ = 0;                // completed contiguous cells; history alone does not establish them
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;   // the leader publishes these after the batch sync
     bool stale_ = false;
     core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
     int32_t* d_hist_ = nullptr;

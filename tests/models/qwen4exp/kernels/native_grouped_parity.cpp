@@ -6,14 +6,14 @@
 //     build/native_grouped_parity --bench   the checks, then v1/new timings of 48 calls in a graph (a window's layers)
 //     build/native_grouped_parity --glue    dec_moe_glue vs native_expert_grouped, every covered format pair, T 1..8
 //                                           (--glue-t/--bench-gu/-down/-ff pick one configuration and time it)
-//     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-ff/-t/-gy/-phase/-sizes/-ab shape the timings
+//     --gu2 also checks the gate/up pair kernel; --bench-gu/-down/-embd/-ff/-t/-gy/-phase/-sizes/-ab shape the timings
 //
 // Every gate/up format with every down format; calls of 0..cap groups of 1..T entries each (an empty call is what the
 // verify window's PCIe call usually is), entries from 0 and from past 0 (the PCIe call's follow the VRAM call's),
 // scattered destinations, stale scratch, grid_groups 0 (= cap), 1, 2, 3, 4 and above cap: the output must be BITWISE
 // equal to v1's, the rows the call must not write included (both start from the same NaN pattern). NVFP4 (its down rows)
 // and MXFP8 at 2304 x 1152 sum in their own fixed order: check_invariant holds them to their own bits at every grouping,
-// and to v1 within rounding.
+// and to v1 within rounding.  The i-quant pairs at 2048 x 512 are held to both: v1's bits, and their own at every grouping.
 //
 // Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
@@ -377,13 +377,14 @@ double diff_over_rms(const std::vector<uint32_t>& ref, const std::vector<uint32_
     return std::sqrt(dd / ss);
 }
 
-// A format with its own fixed summation order (MXFP8 at 2304 x 1152): T tokens x 8 of 24 experts in groups of up to T
+// A call's bits must not depend on its grouping: T tokens x 8 of 24 experts in groups of up to T
 // entries. Every entry's output row must be BITWISE the same as when it runs alone (one group of one entry) and when the
 // pairs are grouped another way (each group reversed, from a later entry on, the groups in reverse order); against v1 it must
-// agree within float rounding (the RMS of the difference over the RMS of v1's output).
-void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s, std::mt19937& rng) {
+// agree within float rounding (the RMS of the difference over the RMS of v1's output): a format may have its own fixed
+// summation order (MXFP8 at 2304 x 1152).
+void check_invariant(int gu, int dt, int64_t H, int64_t FF, int tokens, cudaStream_t s, std::mt19937& rng) {
     constexpr int kTop = 8, kBlobs = 24;
-    Setup S(type, type, H, FF, tokens, kTop + 1, kBlobs, rng, s);   // room for the regrouped call's leading entries
+    Setup S(gu, dt, H, FF, tokens, kTop + 1, kBlobs, rng, s);   // room for the regrouped call's leading entries
     const int pairs = tokens * kTop;
     std::vector<int> ids((size_t) pairs), ord(kBlobs);
     for (int r = 0; r < tokens; ++r) {
@@ -447,7 +448,7 @@ void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s
     }
     if (alone_diff) { std::printf("  alone: %zu floats differ  FAIL\n", alone_diff); ++bad; }
     std::printf("%-8s/%-7s %5lld x %4lld  T %2d  %zu groups: vs v1 rms diff / rms %.2g, regrouped and %d pairs alone %s\n",
-                name_of(type), name_of(type), (long long) H, (long long) FF, tokens, sizes.size(), rel, alone,
+                name_of(gu), name_of(dt), (long long) H, (long long) FF, tokens, sizes.size(), rel, alone,
                 bad ? "FAIL" : "bitwise equal");
     g_fail += bad;
 }
@@ -522,7 +523,7 @@ constexpr int kWarmPairs = 20, kPairs = 40;
 
 // the shape and variants --bench measures; each has a command-line flag (--bench-gu N, ...)
 struct BenchOptions {
-    int gu = 21, down = 23, ff = 768, t = 4, gy = 0, phase = 0;
+    int gu = 21, down = 23, embd = 2560, ff = 768, t = 4, gy = 0, phase = 0;
     std::string sizes;    // another window's group sizes, e.g. "6,6,5,3,1"
     std::string ab;       // "gu2": A / B of the new launches without / with the gate/up pair kernel
 };
@@ -532,8 +533,8 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
                 "weights stream from DRAM as in the engine); v1 / new (grid_groups): medians of %d launches each,\n"
                 "alternating, after %d warm-up pairs - idle GPU assumed\n", kPairs, kWarmPairs);
     // a verify window's shape: 4 tokens x 10 experts, 2560 x 768 IQ3_S / IQ4_XS experts (--bench-gu / --bench-down /
-    // --bench-ff for other formats: 18 / 20 / 640 is IQ3_XXS with IQ4_NL down projections)
-    Setup S(bo.gu, bo.down, 2560, bo.ff, bo.t, 10, 32, rng, s);
+    // --bench-embd / --bench-ff for other formats: 18 / 20 / 640 is IQ3_XXS with IQ4_NL down projections)
+    Setup S(bo.gu, bo.down, bo.embd, bo.ff, bo.t, 10, 32, rng, s);
     std::vector<int> vram(16, 1);
     vram.insert(vram.end(), 12, 2);                                   // 28 groups, 40 entries
     if (!bo.sizes.empty()) {
@@ -541,9 +542,9 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
         for (const char* q = bo.sizes.c_str(); *q;) { vram.push_back(std::atoi(q)); while (*q && *q != ',') ++q; if (*q) ++q; }
     }
     const struct { const char* what; std::vector<int> sizes; int64_t gy; } rows[] = {
-        {"no group (the PCIe call at pcie_frac 0)", {}, 4},
-        {"1 group of 2 entries (a PCIe call)", {2}, 4},
-        {"28 groups, 40 entries (a VRAM call)", vram, bo.gy},
+        {"the PCIe call at pcie_frac 0", {}, 4},
+        {"a PCIe call", {2}, 4},
+        {"a VRAM call", vram, bo.gy},
     };
     const bool ab_gu2 = bo.ab == "gu2";
     k::native_expert_set_mode(-1, bo.phase);   // 1: gate/up + SwiGLU only, 2: down only
@@ -567,7 +568,11 @@ void bench(cudaStream_t s, std::mt19937& rng, const BenchOptions& bo) {
         }
         ck(cudaGraphExecDestroy(ga), "graph");
         ck(cudaGraphExecDestroy(gb), "graph");
-        std::printf("  %-42s %8.2f / %8.2f us (grid_groups %lld)\n", r.what, median(ta), median(tb), (long long) r.gy);
+        const size_t row_bytes = bo.phase == 1 ? S.L.down_off : bo.phase == 2 ? S.L.bytes - S.L.down_off : S.L.bytes;
+        const double mb = (double) ng * (double) row_bytes / 1e6;   // the weights the timed part of a call reads
+        std::printf("  %d groups, %d entries: %8.2f / %8.2f us, %.1f MB of weights: %.0f / %.0f GB/s (grid_groups %lld)  [%s]\n", ng,
+                    std::accumulate(r.sizes.begin(), r.sizes.end(), 0), median(ta), median(tb), mb, mb / median(ta) * 1e3,
+                    mb / median(tb) * 1e3, (long long) r.gy, r.what);
     }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
@@ -818,6 +823,7 @@ int main(int argc, char** argv) {
         else if (a == "--gu2") gu2 = true;   // also check the gate/up pair kernel (2560-value rows only)
         else if (a == "--bench-gu") { num(bo.gu); glue_one = true; }
         else if (a == "--bench-down") { num(bo.down); glue_one = true; }
+        else if (a == "--bench-embd") num(bo.embd);
         else if (a == "--bench-ff") { num(bo.ff); glue_one = true; }
         else if (a == "--bench-t") num(bo.t);
         else if (a == "--bench-gy") num(bo.gy);
@@ -826,7 +832,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-ab" && i + 1 < argc) bo.ab = argv[++i];
         else {
             std::printf("usage: native_grouped_parity [--wide ROWS [--wide-type 40|46] [--wide-phase 1|2]] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
-                        "[--bench-down N] [--bench-ff N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2]]\n");
+                        "[--bench-down N] [--bench-embd N] [--bench-ff N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2]]\n");
             return 2;
         }
     }
@@ -863,8 +869,13 @@ int main(int argc, char** argv) {
     check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
     check(40, 40, 2560, 640, s, rng);
     for (const int ty : {40, 46})   // NVFP4's (down) and MXFP8's own order at Inkling's shape
-        for (const int t : {1, 3, 64}) check_invariant(ty, 2304, 1152, t, s, rng);
+        for (const int t : {1, 3, 64}) check_invariant(ty, ty, 2304, 1152, t, s, rng);
     for (const auto& [gu, dt] : {std::pair{21, 20}, {12, 8}, {22, 42}}) check_hidden(gu, dt, 2560, 640, s, rng);
+    for (int gu : {16, 17, 18, 19, 21, 22, 42})                         // 2048 x 512 experts: 64 calls a gate/up row, 16 a down row
+        for (int dt : {16, 17, 18, 21, 22}) {
+            check(gu, dt, 2048, 512, s, rng, 8);
+            for (const int t : {1, 3, 8}) check_invariant(gu, dt, 2048, 512, t, s, rng);
+        }
     check(21, 23, 2560, 768, s, rng);
     check(18, 20, 2560, 640, s, rng);
     check(18, 20, 512, 256, s, rng, 12);                                // groups of more than 8 entries

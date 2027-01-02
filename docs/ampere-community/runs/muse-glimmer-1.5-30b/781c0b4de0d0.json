@@ -1,0 +1,39 @@
+{
+  "submitter": "riverhh76",
+  "date": "2027-01-02",
+  "commit": "223fe496f0",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX A5000",
+      "vram_gib": 24,
+      "power_w": 230,
+      "pcie": "3.0 x16",
+      "h2d_gbps": 12.3,
+      "sm_mhz": 1560,
+      "mem_mhz": 7601
+    }
+  ],
+  "ram_gib": 124,
+  "cpu": "Intel Xeon Silver 4210R, 10 cores",
+  "ram_gbps": 55.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 1994.3,
+  "prefill_64k_tps": 1743.7,
+  "decode_tps": 220.5,
+  "decode_conv_tps": 95.1,
+  "decode_struct_tps": 507.4,
+  "decode_prose_tps": 67.3,
+  "accept_conv_pct": 22.3,
+  "accept_struct_pct": 96.0,
+  "accept_prose_pct": 14.2,
+  "draft_len_conv": 15.0,
+  "draft_len_struct": 32.2,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "RTX A5000 24GB (sm_86); 2x A5000 host, the other card idle during the run"
+}

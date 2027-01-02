@@ -10,9 +10,9 @@
 //     guard, not the contract.
 // (2) native_expert_grouped, every gate/up format with the down formats: groups of 0..11 entries (more than a pass
 //     of GRP_NC), unused grid rows (cap_groups > groups), scattered destinations; bitwise, new vs old, the rows it
-//     must not write included.  The UD file's down formats (MXFP4, IQ3_S) at its real 5120 x 2304 also run
-//     against a double reference of the whole expert: dequantized weights, the kernel's own q8_1-rounded
-//     activations, SwiGLU and its q8_1 rounding redone on the host.
+//     must not write included.  The UD file's down formats (MXFP4, IQ3_S) at its real 5120 x 2304 and the i-quant
+//     pairs at 2048 x 512 also run against a double reference of the whole expert: dequantized weights, the
+//     kernel's own q8_1-rounded activations, SwiGLU and its q8_1 rounding redone on the host.
 //
 // NVFP4 blocks come in three scale profiles (narrow; pack-like block values with 2e-5..2e-4 tails; pack-like with scale
 // bytes 0x7F, 0xFF, bit 7 set, 0 and subnormals), all of which every path must decode alike.
@@ -66,6 +66,7 @@ const char* name_of(int t) {
         case 16: return "IQ2_XXS";
         case 17: return "IQ2_XS";
         case 18: return "IQ3_XXS";
+        case 19: return "IQ1_S";
         case 20: return "IQ4_NL";
         case 21: return "IQ3_S";
         case 22: return "IQ2_S";
@@ -627,6 +628,8 @@ int main(int argc, char** argv) {
     check_grouped(39, 39, 2048, 2048, s, rng);                               // MXFP4 gate/up + down at 2048 x 2048
     check_grouped_ref(39, 39, 2048, 2048, s, rng);
     check_grouped_ref(39, 39, 768, 4096, s, rng);
+    for (int gu : {16, 17, 18, 19, 21, 22})                                 // the i-quant pairs at 2048 x 512
+        for (int dt : {16, 17, 18, 21, 22}) check_grouped_ref(gu, dt, 2048, 512, s, rng);
     check_mxfp4_cpasync_envelope(s, rng);
     check_mxfp4_edge_scales(s, rng);   // the MXFP4 dequantizer at the E8M0 exponent edges
     check_mmvq(21, 2304, 67, s, rng);                                       // IQ3_S rows at the down row length

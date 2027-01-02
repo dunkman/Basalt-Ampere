@@ -151,8 +151,8 @@ class DeepSeek41(Arch):
                         ok = t.type_id in (0, 30)
                         want = "F32 (type 0) or BF16 (type 30)"
                     elif suf in self.BF16_LAYER:
-                        ok = t.type_id == 30
-                        want = "BF16 (type 30)"
+                        ok = t.type_id in (8, 30)   # the engine turns Q8_0 into BF16 as it loads
+                        want = "BF16 (type 30) or Q8_0 (type 8)"
             if not ok:
                 raise ConvertError(f"{name} is {t.type_name} (type {t.type_id}); expected {want}")
 

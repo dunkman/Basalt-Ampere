@@ -140,7 +140,7 @@ bool PromptPath::start_routed(std::string& err) {
 }
 
 int PromptPath::stage_of(int off) const {
-    return routed_ ? std::min(off, kRoutedStage) : sliced_ ? std::min(off, slice_) : selective_ ? std::min(off, iq::kGroup) : off;
+    return routed_ ? std::min(off, routed_stage_) : sliced_ ? std::min(off, slice_) : selective_ ? std::min(off, iq::kGroup) : off;
 }
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file);
@@ -193,7 +193,7 @@ bool PromptPath::routed_pays(int rows) {
         for (int e = 0; e < g.n_expert; ++e)
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, sliced_ ? stage_n_ : kRoutedStage), bk::cpu::MAXT, copy_ms, job_ms_);
+        const RoutedSplit s = choices_.expect(l, off.data(), rows, 2 * std::min(n, began_ && sliced_ ? stage_n_ : routed_stage_), bk::cpu::MAXT, copy_ms, job_ms_);
         split += routed_layer_ms(s, copy_ms, job_ms_);
         // a pass's copies have the link to themselves; a routed read's (copy_ms) share the host's memory with the pool at work
         probed += n * probe_ms_.of(locked);
@@ -224,6 +224,14 @@ bool PromptPath::routed_pays(int rows) {
         copy_ms_.held = std::max(std::min(probe_ms_.held, copy_ms_.held), 0.99 * copy_ms_.held);
     }
     return judged_;
+}
+
+bool PromptPath::short_routed(int rows, int window_rows) {
+    const core::ExpertTier* tier = m_.tier();
+    if (!tier || began_ || !short_room_) return false;   // a longer read's buffers are open: its short tail stays windows
+    // of the tier's layers, the drafter's among them: the slots are counted over the same ones
+    const int64_t experts = (int64_t) m_.pack().experts.size() * m_.geo().n_expert;
+    return rows > prompt_chunk_from_routed(tier->gpu_slots(), experts, window_rows) && routed_pays(rows);
 }
 
 // The experts' tables as begin() wrote them, to the card.

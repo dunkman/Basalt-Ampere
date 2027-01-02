@@ -6,12 +6,23 @@ Ampere GPUs. It reads two kinds of runs every time it opens; nothing is converte
 - **community-1 runs** from `docs/ampere-community/` (made with `basalt-bench --community`, checked by CI).
   The page reads `docs/ampere-community/index.json`, which `tools/build_ampere_bench_index.py` builds.
 - **Legacy rows** from the older tables in `docs/ampere-benchmarks.md`, measured with their own flags.
-  They carry a **Legacy** badge, hollow dashed dots and striped bars in the charts, and a
+  They carry a **Legacy** badge, grey text, hollow dashed dots and striped bars in the charts, and a
   **Show legacy runs** box turns them off (`?legacy=0` in a link; `showLegacy` in the settings sets the default).
 
 What the page does:
 
-- Filters: GPU, engine, version, model, quant, drafter, free-text search, and the legacy box.
+- Filters: GPU, engine, version, model, quant, drafter, contributor, free-text search, and the legacy box. The Version menu
+  groups the releases under their main version: **All v0.12.0**, or one release. The lists are menus in the page's style; a hidden `<select>` under each keeps the value.
+  Arrow keys, Home / End and typing the start of a name move in an open menu.
+- **History** (`?history=`): a re-run of a set-up (same card, model, quant, contributor and host) replaces its run file, and the
+  earlier versions come from the file's git history. **Latest run only** (the default), **Latest + previous** (`prev`) or
+  **Full history** (`all`). With a main version picked under Version, History counts among that version's releases; one picked
+  release shows as it is. Earlier versions are grey rows with hollow dots in the charts, and their details link to the run
+  file at the commit that held it. **Compare all N versions of this set-up** in a row's details puts them side by side,
+  oldest first (the newest 8 when there are more).
+- The wide table: on a window too narrow for it, the left columns (Compare to Version, as many as fit in 70 % of the width)
+  stay in place while the results scroll sideways, and a sideways bar stays at the bottom of the window while the table is in
+  view. With the mouse over the table, the arrow keys, Page Up / Page Down and Home / End move it without a click.
 - Measures: decode (chat / structured / prose / all three), prefill 16K / 64K (and 23K for legacy rows),
   draft acceptance, loaded size (legacy rows).
 - Charts: the range of each model and quant across all runs (dots coloured by GPU), and the best run per GPU.
@@ -21,7 +32,8 @@ What the page does:
 - Compare runs: tick **Compare** on up to 8 rows and they stand side by side above the table, one column per run:
   hardware, model and quant, engine and version, drafter, engine arguments or flags, and every result. The best result
   of each row is bold, each later run shows its difference in % against the first column, and settings that are the
-  same for every run are grey. The address bar keeps the selection (`?cmp=`), so a comparison can be linked: a legacy
+  same for every run are grey. The address bar keeps the selection (`?cmp=`), so a comparison can be linked: a community
+  run is named with its version (`<id>@v0.12.0-ampere.4`), so the link still shows that run after a re-run on a newer version; a legacy
   row's id comes from the whole row as written plus its section's set-up (version, hardware, command), so a link survives rows
   added above it, a row that is later changed drops out of the link instead of turning into another run, and only identical
   rows share an id (with a counter). A link that names a run twice shows it once. **Copy as Markdown table** gives the same table for an issue or a discussion.
@@ -35,10 +47,12 @@ What the page does:
   the benchmark's flags and the row's drafter) and comments: the `model` path to set to your own pack (runs do not
   record the pack file), which settings the run did not record, and the `doctor` and `serve` commands. Checked with
   `basalt doctor --config` on v0.11.0-ampere.4.
-- One page per GPU: `…/bench/?gpu=RTX%203060` shows only that card. The "best per GPU" chart links to these pages.
+- One page per GPU: `…/bench/?gpu=RTX%203060` shows only that card. The "best per GPU" chart links to these pages, and
+  **Clear filters** goes back to all GPUs.
 - The Basalt theme: the page adopts the colours and type of the Basalt web console (`serve/web/app.css`) and
   basaltllm.com: basalt greys, the ember accent, Geist and Geist Mono, mono capital column heads. The console is dark
-  only; the light mode keeps the same family with the deeper ember. The GPU colours of the charts stay the page's own.
+  only; the light mode keeps the same family with the deeper ember. The GPU colours of the charts stay the page's own,
+  with darker shades in the light mode.
 - Light and dark mode; the filters go into the address bar, so a view can be linked.
 
 ## Files
@@ -58,8 +72,10 @@ Both readers work in the browser and in Node.
 `index.json` is not committed; it is built when the site is deployed, so a run's pull request only adds
 its own file. A Pages workflow needs three steps after the checkout:
 
-1. `python3 tools/build_ampere_bench_index.py --dir docs/ampere-community --out docs/ampere-community/index.json --release-tags origin`
-   (`--release-tags` names each run's engine by the release tag on its commit, for example `v0.12.0-ampere.2`; leave it out to show `engine_version` only)
+1. `python3 tools/build_ampere_bench_index.py --dir docs/ampere-community --out docs/ampere-community/index.json --release-tags origin --history .`
+   (`--release-tags` names each run's engine by the release tag on its commit, for example `v0.12.0-ampere.2`; leave it out to show `engine_version` only;
+   `--history` adds the earlier versions of each run file from the git history of that checkout, which must be a full clone: `fetch-depth: 0` in
+   `actions/checkout`; leave it out for a page without the History filter)
 2. Upload `docs/` as the Pages artifact (`actions/upload-pages-artifact`, `path: docs`).
 3. Deploy it (`actions/deploy-pages`), with Settings → Pages → Source set to "GitHub Actions".
 
@@ -83,7 +99,9 @@ Each entry of `index.json` (or run file) becomes one row: `gpus` gives the GPU l
 commit, added by `--release-tags`; `engine_version (untagged)` for another commit in such an index), else
 `engine_version` (or `commit`); `submitter`, `date`,
 `kv`, `engine_args` and `notes` are shown as they are. The drafter is read from `--drafter` in
-`engine_args`; the preset's own choice shows as empty. Fields the page does not know are ignored.
+`engine_args`; the preset's own choice shows as empty. An entry with `history: true` is an earlier version of the run
+`history_of`: `history_rank` counts back from the current run (1 = the one before it) and `history_commit` is the commit that
+holds it; `pinned_id` on a current run is the id it gets once a re-run replaces it. Fields the page does not know are ignored.
 
 ## How the legacy Markdown is read
 

@@ -3,11 +3,12 @@
 // against
 //   - a double-precision reference: the weights dequantized by ggml's own to_float, times the FP32 activations
 //     (gate/up, SwiGLU, down), and
-//   - the MMQ path in expert_mmq.cpp's sequence (gather_native into 16-expert groups, q8_1 of the slots' activations,
-//     gate/up, SwiGLU, q8_1 of H, down).
+//   - the MMQ path in expert_mmq.cpp's sequence for a streamed chunk (gather_native_group into 16-expert groups, q8_1
+//     of the slots' activations, gate/up, SwiGLU, q8_1 of H, down).
 // Both round the activations and H to int8 per 32 values, differently, so this is not a bitwise test: the fused
 // path's error against the reference has to be comparable to MMQ's own (at most 1.5x its RMS and 2x its worst row).
-// The pairs cover every format the kernels take: gate/up IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL,
+// The pairs cover every format the kernels take: gate/up IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL
+// and, at 2048 x 512, the IQ2 / IQ3 formats (those also at a few and at many rows an expert),
 // and a layer whose up rows have their own format (IQ2_S gate, IQ2_XXS up: MMQ runs a product per half).
 // Part 1 (reference), per pair: 256 tokens over 64 experts, skewed routing - experts with 0 rows, with one, with
 // several 64-row tiles - an all-zero token, per-expert blobs at unrelated (2-byte aligned) addresses, three launches of
@@ -207,13 +208,20 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
     ck(cudaMemcpyAsync(b.bounds.p, bh.data(), bh.size() * 4, cudaMemcpyHostToDevice, s), "bounds");
     mmq::iota(b.ident.as<int32_t>(), rows, s);
     mmq::quantize(x_dev, src_dev, b.xq.p, (int) p.gu, N, N, rows, s);
+    mmq::GatherGroup gg;
     for (size_t j = 0; j < n; ++j) {
         const size_t q = j % GROUP;
-        const uint8_t* bl = blob[(size_t) order[j]];
-        if (!direct)
-            mmq::gather_native(bl, bl + geo.up_off, gb, bl + geo.down_off, db, b.grp_gu.as<uint8_t>() + q * gub,
-                               b.grp_d.as<uint8_t>() + q * db, s, nullptr, nullptr, ub);
+        gg.blob[q] = blob[(size_t) order[j]];
+        gg.n = (int) q + 1;
         if (q + 1 < GROUP && j + 1 < n) continue;
+        if (!direct && !mmq::gather_native_group(gg, geo.up_off, gb, geo.down_off, db, b.grp_gu.p, gub, b.grp_d.p, db, s, 0,
+                                                 nullptr, ub))
+            for (int i = 0; i < gg.n; ++i) {
+                const uint8_t* bl = gg.blob[i];
+                mmq::gather_native(bl, bl + geo.up_off, gb, bl + geo.down_off, db, b.grp_gu.as<uint8_t>() + (size_t) i * gub,
+                                   b.grp_d.as<uint8_t>() + (size_t) i * db, s, nullptr, nullptr, ub);
+            }
+        gg = mmq::GatherGroup{};
         const size_t j0 = j - q, g = j0 / GROUP;
         const int ngx = (int) (q + 1);
         const int64_t r0 = bh[j0], nr = bh[j + 1] - r0;
@@ -312,8 +320,9 @@ std::vector<int32_t> download_i(const Dev& d, size_t n) {
 }
 
 // part 1: against the double-precision reference (and batch-width / token-position invariance)
-void reference_part(const Pair& p, cudaStream_t s) {
-    constexpr int T = 256, E = 64, ZERO = 77;
+void reference_part(const Pair& p, cudaStream_t s, int T = 256) {
+    constexpr int E = 64;
+    const int ZERO = std::min(77, T - 1);
     const Geo geo(p);
     const int N = geo.N, FF = geo.FF, K = geo.K;
     std::mt19937 rng(136 + (unsigned) p.gu * 7 + (unsigned) p.d + (unsigned) N);
@@ -437,13 +446,13 @@ void reference_part(const Pair& p, cudaStream_t s) {
     }
     if (!y_v2.empty()) {
         // batch-width and token-position invariance: take a smaller permuted subset of tokens and require bitwise equality
-        constexpr int T2 = 73;
-        std::vector<int> pick_t(T2);
-        for (int i = 0; i < T2; ++i) pick_t[i] = (i * 11 + 19) % T;
+        const int T2 = std::min(73, T / 2);
+        std::vector<int> pick_t((size_t) T2);
+        for (int i = 0; i < T2; ++i) pick_t[(size_t) i] = (i * 11 + 19) % T;
         std::vector<float> x2((size_t) T2 * N);
         std::vector<int32_t> ids2((size_t) T2 * K);
         for (int i = 0; i < T2; ++i) {
-            const int orig = pick_t[i];
+            const int orig = pick_t[(size_t) i];
             std::copy_n(x.data() + (size_t) orig * N, N, x2.data() + (size_t) i * N);
             std::copy_n(ids.data() + (size_t) orig * K, K, ids2.data() + (size_t) i * K);
         }
@@ -460,7 +469,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
         const std::vector<int32_t> slot_sub = download_i(fb2.slot, (size_t) rows2);
         size_t ndiff = 0;
         for (int i = 0; i < T2; ++i) {
-            const int orig = pick_t[i];
+            const int orig = pick_t[(size_t) i];
             for (int k = 0; k < K; ++k) {
                 const float* a = y_v2.data() + (size_t) slot_v2[(size_t) (orig * K + k)] * N;
                 const float* b = y_sub.data() + (size_t) slot_sub[(size_t) (i * K + k)] * N;
@@ -649,6 +658,21 @@ int main(int argc, char** argv) {
             {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, "A3B Q8_0 / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
             {GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, "A3B IQ4_XS / Q8_0", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
             {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "A3B IQ3_XXS / IQ4_NL", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "A3B IQ3_S / IQ4_NL", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "A3B IQ3_S / IQ3_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S, "A3B IQ2_S / IQ3_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ3_S, "A3B IQ2_XXS / IQ3_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S, "A3B IQ2_XS / IQ3_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "A3B IQ3_XXS / IQ3_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, "A3B IQ4_XS / IQ3_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, "A3B IQ2_S / IQ2_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, "A3B IQ2_XS / IQ2_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_S, GGML_TYPE_IQ2_S, "A3B IQ3_S / IQ2_S", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, "A3B IQ2_S / IQ3_XXS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, "A3B IQ2_XS / IQ3_XXS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS, "A3B IQ3_XXS / IQ3_XXS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, "A3B IQ2_XXS / IQ2_XS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
+            {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, "A3B IQ2_XXS / IQ2_XXS", GGML_TYPE_COUNT, 2048, 512, 8, 256, true},
         };
         // Refusal checks: Q4_K down at n_ff 640, cross-paired shapes, mixed gu/up at 2048 x 512, Q6_K, and v2-off gating
         auto refuse = [](bool cond, const char* msg) {
@@ -671,8 +695,12 @@ int main(int argc, char** argv) {
         refuse(fused::native_supported(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, -1, 2048, 512) ||
                fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q6_K, -1, 2048, 512),
                "Q6_K must not be supported by fused native kernels");
+        refuse(fused::native_supported(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, -1, 2560, 640) ||
+               fused::native_v2_covers(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, -1, 2560, 640),
+               "256-value blocks down must not be supported at n_ff 640");
         fused::native_v2_override(0);
         refuse(fused::native_supported(GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, -1, 2048, 512) ||
+               fused::native_supported(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, -1, 2048, 512) ||
                fused::native_supported(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, -1, 2048, 512) ||
                fused::native_supported(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, -1, 2560, 640),
                "v2-only formats/shapes must be refused when v2 is off");
@@ -703,10 +731,15 @@ int main(int argc, char** argv) {
             if (only && std::string(p.name).find(only) == std::string::npos) continue;
             if (!fused::native_supported((int) p.gu, (int) p.d, (int) p.up(), p.n_embd, p.n_ff))
                 throw std::runtime_error(std::string(p.name) + ": not covered by the native kernels");
-            if (ref) reference_part(p, s);
+            if (!ref) continue;
+            reference_part(p, s);
+            if (p.d == GGML_TYPE_IQ2_XXS || p.d == GGML_TYPE_IQ2_XS || p.d == GGML_TYPE_IQ2_S || p.d == GGML_TYPE_IQ3_XXS ||
+                p.d == GGML_TYPE_IQ3_S)
+                for (int T : {40, 1000}) reference_part(p, s, T);
         }
         if (timing) {
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2], pairs[5], pairs[9], pairs[10], pairs[11], pairs[12]}) {
+            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[2], pairs[5], pairs[9], pairs[10], pairs[11], pairs[12],
+                                  pairs[15], pairs[16], pairs[17]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }

@@ -72,9 +72,9 @@ void dump_common(const CommonOptions& o) {
     put("eos_ids", o.eos_ids); put("gpu", o.gpu); put("gpu_mode", o.gpu_mode);
     put("gpu_share", o.gpu_share); put("gpu_plan", o.gpu_plan); put("arch", o.arch);
     put("ppl_base", o.ppl_base); put("ppl_out", o.ppl_out); put("spec", o.spec);
-    put("spec_given", o.spec_given); put("suffix_draft", o.suffix_draft); put("mtp_max_t", o.mtp_max_t);
+    put("spec_given", o.spec_given); put("suffix_draft", o.suffix_draft); put("ngram_draft", o.ngram_draft); put("mtp_max_t", o.mtp_max_t);
     put("reproducible", o.reproducible); put("spec_oracle", o.spec_oracle); put("draft_experts", o.draft_experts);
-    put("drafter_device", o.drafter_device); put("diag_teacher", o.diag_teacher); put("diag_tier_frozen", o.diag_tier_frozen);
+    put("drafter", o.drafter); put("drafter_device", o.drafter_device); put("diag_teacher", o.diag_teacher); put("diag_tier_frozen", o.diag_tier_frozen);
     put("diag_sleep_refuse", o.diag_sleep_refuse);
     put("diag_dump", o.diag_dump); put("diag_tier_ram", o.diag_tier_ram); put("diag_tier_vram", o.diag_tier_vram);
     put("diag_serial_prompt", o.diag_serial_prompt); put("diag_logits", o.diag_logits); put("diag_batch_check", o.diag_batch_check);
@@ -118,7 +118,7 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.prefill_until", o.prefill_until); put("qwen4exp.dump_final_r", o.dump_final_r); put("qwen4exp.relaxed_drafting", o.relaxed_drafting);
     put("qwen4exp.relax_special_from", o.relax_special_from); put("qwen4exp.relax_call_open", o.relax_call_open); put("qwen4exp.relax_call_close", o.relax_call_close);
     put("qwen4exp.spec_corrupt", o.spec_corrupt); put("qwen4exp.mtp", o.mtp); put("qwen4exp.dflash2", o.dflash2);
-    put("qwen4exp.dmtp", o.dmtp); put("qwen4exp.drafter", o.drafter); put("qwen4exp.dmtp_weights", o.dmtp_weights);
+    put("qwen4exp.dmtp", o.dmtp); put("qwen4exp.dmtp_weights", o.dmtp_weights);
     put("qwen4exp.mtp_window", o.mtp_window); put("qwen4exp.pcie_frac", o.pcie_frac); put("qwen4exp.adapt_every", o.adapt_every);
     put("qwen4exp.adapt_every_given", o.adapt_every_given); put("qwen4exp.peer_exclusive_given", o.peer_exclusive_given); put("qwen4exp.adapt_decay", o.adapt_decay);
     put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);

@@ -16,12 +16,12 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_legacy.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/spec/dflash2_checks.hpp"
 
 #include <algorithm>
-#include <climits>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -52,15 +52,6 @@ uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z, b
     return taps_b + z.act * 2 + z.taps.scratch_rows * (n_embd + 3) * 4 + 2 * z.kv * KV * 4;
 }
 
-// An integer setting in int's range (a value outside it is refused, not truncated).
-int num(const Json& m, const char* k, bool& ok, const char* legacy = nullptr) {
-    const Json* v = m.get(k);
-    if (!v && legacy) v = m.get(legacy);
-    const bool whole = v != nullptr && v->type == Json::Type::Int && v->u <= (uint64_t) INT_MAX;
-    if (!whole) { ok = false; return 0; }
-    return v->neg ? -(int) v->u : (int) v->u;
-}
-
 }  // namespace
 
 bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& c,
@@ -68,17 +59,17 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     const Json* d = meta.get("dflash2");
     if (d == nullptr || !d->is_object()) { err = "dflash2: the pack has no meta.dflash2"; return false; }
     bool ok = true;
-    c.layers = num(*d, "layers", ok, "n_layers");
-    c.block = num(*d, "block", ok, "block_size");
-    c.mask_id = num(*d, "mask_token_id", ok);
-    c.window = num(*d, "window", ok, "sliding_window");
-    c.n_head = num(*d, "heads", ok, "n_head");
-    c.n_kv = num(*d, "kv_heads", ok, "n_head_kv");
-    c.head_dim = num(*d, "head_dim", ok);
-    c.ff = num(*d, "ff", ok, "intermediate_size");
-    c.conv_group = num(*d, "conv_group", ok, "conv_group_size");
-    c.rank = num(*d, "rank", ok, "selector_rank");
-    c.top_k = num(*d, "top_k", ok, "selector_top_k");
+    c.layers = dflash2_int(*d, "layers", ok, "n_layers");
+    c.block = dflash2_int(*d, "block", ok, "block_size");
+    c.mask_id = dflash2_int(*d, "mask_token_id", ok);
+    c.window = dflash2_int(*d, "window", ok, "sliding_window");
+    c.n_head = dflash2_int(*d, "heads", ok, "n_head");
+    c.n_kv = dflash2_int(*d, "kv_heads", ok, "n_head_kv");
+    c.head_dim = dflash2_int(*d, "head_dim", ok);
+    c.ff = dflash2_int(*d, "ff", ok, "intermediate_size");
+    c.conv_group = dflash2_int(*d, "conv_group", ok, "conv_group_size");
+    c.rank = dflash2_int(*d, "rank", ok, "selector_rank");
+    c.top_k = dflash2_int(*d, "top_k", ok, "selector_top_k");
     const Json* th = d->get("rope_theta");
     const Json* eps = d->get("eps") ? d->get("eps") : d->get("rms_norm_eps");
     const Json* causal = d->get("causal") ? d->get("causal") : d->get("is_causal");
@@ -231,13 +222,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     // a tensor's place in the section; `type` its stored type (BF16 when the record names none)
     auto find_as = [&](const std::string& name, int64_t elems, uint64_t& off, std::string& type) {
         const Json* t = tens->get(name);
-        const Json* ty = t ? t->get("type") : nullptr;
-        type = ty != nullptr && ty->is_string() ? ty->s : "BF16";
-        const uint64_t want = type == "F32"            ? (uint64_t) elems * 4
-                              : type == "BF16"         ? (uint64_t) elems * 2
-                              : type == "Q8_0"         ? (uint64_t) elems / 32 * 34
-                              : type == "NVFP4_PLANES" ? (uint64_t) elems / 64 * 36
-                                                       : 0;
+        type = dflash2_stored_type(t);
+        const uint64_t want = type == "F32" ? (uint64_t) elems * 4 : dflash2_stored_bytes(type, (uint64_t) elems);
         if (want == 0 || !dflash2_span(t, want, section.bytes, off)) {
             err = "dflash2: tensor " + name + " is missing or has the wrong size or type";
             return false;
@@ -341,9 +327,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
             err = "dflash2: unsupported F32 projection " + name;
             return m;
         }
-        const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
-                               : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
-        uint8_t* w = at(name, off, bytes);
+        uint8_t* w = at(name, off, dflash2_stored_bytes(type, (uint64_t) (rows * K)));
         if (w == nullptr) return m;
         m.w = w;
         if (type == "BF16") return m;

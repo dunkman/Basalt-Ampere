@@ -39,6 +39,12 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
                 return;
             }
         }
+        if constexpr (kDown512<TD>) {
+            if (L.n_ff == 512) {
+                launch_down_kernel(native_down_sub8_kernel<TD, true, kDown512Calls>, native_down_sub8_kernel<TD, false, kDown512Calls>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                return;
+            }
+        }
         launch_down_kernel(native_down_sub8_kernel<TD, true>, native_down_sub8_kernel<TD>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
     else if constexpr (TD == 39) {   // the MXFP4 kernels of iq_kernels.cu come first (launch_down_mxfp4)

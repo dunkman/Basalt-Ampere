@@ -721,6 +721,40 @@ int run_batch_plan_test() {
         check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
     }
 
+    {   // PipelinePolicy: a split's rounds overlap while that gives more tokens a ms, each count of slots by its own numbers
+        const auto sim = [](basalt::program::serve::PipelinePolicy& pol, double over, double serial, int slots, int rounds) {
+            int overlapped = 0;
+            for (int i = 0; i < rounds; ++i) {
+                const bool ov = pol.overlap(slots);
+                overlapped += ov;
+                pol.observe(100, 100.0 / (ov ? over : serial));
+            }
+            return overlapped;
+        };
+        basalt::program::serve::PipelinePolicy fast;
+        check(sim(fast, 0.40, 0.30, 4, 640) > 640 * 3 / 4, "PipelinePolicy: the overlap stays where it is faster");
+        basalt::program::serve::PipelinePolicy slow;
+        check(sim(slow, 0.20, 0.35, 4, 640) < 640 / 4, "PipelinePolicy: serial windows where the overlap is slower");
+        check(sim(slow, 0.40, 0.30, 2, 640) > 640 * 3 / 4, "PipelinePolicy: another count of slots measures for itself");
+        check(sim(slow, 0.20, 0.35, 4, 640) < 640 / 8, "PipelinePolicy: the first count's numbers are kept");
+        basalt::program::serve::PipelinePolicy changed;
+        sim(changed, 0.20, 0.35, 8, 640);
+        check(sim(changed, 0.45, 0.35, 8, 5120) > 5120 / 2, "PipelinePolicy: the overlap comes back once it is faster");
+        for (const int start : {0, 1}) {
+            basalt::program::serve::PipelinePolicy uneven;
+            int overlapped = 0, landed = start;
+            for (int i = 0; i < 640; ++i) {
+                const bool ov = uneven.overlap(3);
+                overlapped += ov;
+                if (ov) uneven.observe(landed++ % 2 ? 32 : 16, 50.0);
+                else uneven.observe(48, 48 / 0.436);
+            }
+            check(overlapped > 640 * 3 / 4, "PipelinePolicy: unequal microbatches count as a pair");
+        }
+        basalt::program::serve::PipelinePolicy lone;
+        check(sim(lone, 0.1, 0.9, 1, 64) == 64, "PipelinePolicy: a lone slot has no serial arm");
+    }
+
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
         basalt::program::serve::DraftCost dc;
         dc.set_experts(384, 8);

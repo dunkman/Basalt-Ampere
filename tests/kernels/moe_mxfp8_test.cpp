@@ -930,6 +930,20 @@ int main(int argc, char** argv) {
         const float e_sec = 0.0f;
 #endif
         const float e_mx8 = run_zb(w8, false, false, false);
+#if BASALT_CUDA_CC < 89
+        // A NaN activation (codes 0x7F and 0xFF, even and odd columns) must stay one in its row, and in no other.
+        for (size_t i = 0; i < (size_t) R * (C / 128); ++i) std::memset(reinterpret_cast<block_mxfp8*>(w8.data())[i].d, 127, 4);
+        constexpr int kNan = 4;   // rows 0 to 3 get one each
+        for (int r = 0; r < kNan; ++r) ck(cudaMemset((uint8_t*) da + (size_t) r * C + r, r < 2 ? 0x7F : 0xFF, 1), "nan code");
+        run_zb(w8, false, false, false);
+        std::vector<float> hn((size_t) rows * R);
+        ck(cudaMemcpy(hn.data(), dout, hn.size() * 4, cudaMemcpyDeviceToHost), "nan out cp");
+        for (size_t i = 0; i < hn.size(); ++i)
+            if (i < (size_t) kNan * R ? !std::isnan(hn[i]) : !std::isfinite(hn[i])) {
+                std::printf("FAIL NaN activation: row %zu is %g\n", i / R, hn[i]);
+                return 1;
+            }
+#endif
         for (void* q : {(void*) dx, da, (void*) dout, (void*) db, (void*) dblk4, (void*) dblk8}) cudaFree(q);
         std::printf("moe_mxfp8 UE8M0 0xFF zero-block: w4=%.3e cm=%.3e sectors=%.3e mxfp8=%.3e\n", e_rm, e_cm, e_sec, e_mx8);
         if (e_rm != 0.0f || e_cm != 0.0f || e_sec != 0.0f || e_mx8 != 0.0f) {

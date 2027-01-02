@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Validate an Ampere community benchmark directory and bundle runs into one JSON index (stdlib only).
 
-    build_ampere_bench_index.py [--dir DIR] [--out FILE] [--release-tags REMOTE] [--dry-run] [--check]
+    build_ampere_bench_index.py [--dir DIR] [--out FILE] [--release-tags REMOTE] [--history GIT_DIR]
+                                [--dry-run] [--check]
     build_ampere_bench_index.py --reference-blackwell UPSTREAM_DIR --ampere-dir DIR --out FILE
 
 Validates DIR with tools/check_benchmarks.py first; exits 1 on any schema, formatting, or duplicate-setup error.
@@ -12,6 +13,10 @@ With --release-tags REMOTE, the release tags of REMOTE (`git ls-remote --tags`) 
 whose commit is a release tag's commit gets "release" (for example "v0.12.0-ampere.2"), and the index gets
 "release_tags": true so the page can tell an untagged commit from an index built without tags. When git or the
 remote cannot be reached, the index is built without release names and a warning is printed.
+
+With --history GIT_DIR (a checkout that holds DIR, with its full history), the index also gets the earlier versions
+of each run file: see add_history(). When git cannot read the history, the index is built without them and a warning
+is printed.
 
 In --reference-blackwell mode, extracts a deduplicated set of recent single-GPU Blackwell (sm_120) reference runs
 from UPSTREAM_DIR (docs/community) for models present in AMPERE_DIR, keeping the newest/fastest run per
@@ -135,6 +140,61 @@ def build_index(root, tags=None):
     return [], index
 
 
+def _git(git_dir, *args):
+    return subprocess.run(["git", "-C", git_dir, *args], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+
+
+def _engine_label(entry):
+    """What tells two versions of one set-up apart: the release, else engine_version, else the commit."""
+    return str(entry.get("release") or entry.get("engine_version") or entry.get("commit") or "")
+
+
+def add_history(index, root, git_dir, tags=None):
+    """Add the earlier versions of each run file to index, from the git history of HEAD in git_dir.
+
+    A re-run of a set-up replaces its run file, so the file's history holds the earlier runs. For each engine label
+    (_engine_label) other than the current run's, the newest version of the file becomes an entry of its own:
+    "id": "<id>@<label>", "history": true, "history_of": the current run's id, "history_rank": 1 for the version just
+    before the current run, 2 for the one before that, and "history_commit": the repository commit that holds it.
+    The current run gets "pinned_id", the id it will have as an earlier version, so a link can keep naming it after the
+    next re-run. The index gets "history": true. Returns False, with index unchanged, when git cannot read the history."""
+    try:
+        prefix = os.path.relpath(os.path.abspath(root), os.path.abspath(git_dir)).replace(os.sep, "/")
+        if _git(git_dir, "rev-parse", "--is-shallow-repository").strip() == "true":
+            print(f"warning: {git_dir} is a shallow clone: earlier versions before its first commit are missing", file=sys.stderr)
+        earlier = []
+        for e in index["runs"]:
+            path = f"./{prefix}/{e['path']}"  # ./ : from git_dir, which can be below the repository's top
+            seen = {_engine_label(e)}
+            for commit in _git(git_dir, "log", "--format=%H", "HEAD", "--", path).split():
+                try:
+                    row = check_benchmarks.loads_strict(_git(git_dir, "show", f"{commit}:{path}"))
+                    json.dumps(row, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                except (subprocess.CalledProcessError, ValueError):
+                    continue  # the file was deleted in this commit, or holds something the index cannot (1e309, a lone surrogate)
+                if not isinstance(row, dict):
+                    continue
+                h = _format_entry(e["path"], row)
+                name = release_of(h.get("commit"), tags)
+                if name:
+                    h["release"] = name
+                label = _engine_label(h)
+                if not label or label in seen:
+                    continue  # a newer version of the file already stands for this engine
+                seen.add(label)
+                h.update({"id": f"{e['id']}@{label}", "history": True, "history_of": e["id"],
+                          "history_rank": len(seen) - 1, "history_commit": commit})
+                earlier.append(h)
+    except (OSError, ValueError, subprocess.SubprocessError) as err:
+        print(f"warning: no earlier versions: cannot read the git history of {root} in {git_dir} ({err})", file=sys.stderr)
+        return False
+    for e in index["runs"]:
+        e["pinned_id"] = f"{e['id']}@{_engine_label(e)}"
+    index["runs"] += earlier  # in the order of their current runs, newest first
+    index["history"] = True
+    return True
+
+
 def build_blackwell_reference_index(upstream_root, ampere_root, min_version=MIN_BLACKWELL_VERSION):
     """Extract deduplicated single-GPU Blackwell reference runs for models present in ampere_root."""
     amp_problems, amp_rows = check_benchmarks.check_dir(ampere_root, fix=False)
@@ -222,6 +282,11 @@ def main(argv=None):
         metavar="REMOTE",
         help="name each run's engine by the release tag of REMOTE (a git remote or URL) on its commit",
     )
+    parser.add_argument(
+        "--history",
+        metavar="GIT_DIR",
+        help="add the earlier versions of each run file from the git history of GIT_DIR (a full clone that holds --dir)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="validate and build in memory without writing")
     parser.add_argument("--check", action="store_true", help="exit 1 if --out does not match the freshly built index")
     args = parser.parse_args(argv)
@@ -234,12 +299,18 @@ def main(argv=None):
         print("error: --release-tags applies to --dir only, not to --reference-blackwell", file=sys.stderr)
         return 2
 
+    if args.reference_blackwell and args.history:
+        print("error: --history applies to --dir only, not to --reference-blackwell", file=sys.stderr)
+        return 2
+
     if args.reference_blackwell:
         problems, index = build_blackwell_reference_index(args.reference_blackwell, args.ampere_dir)
         label = args.reference_blackwell
     else:
         tags = release_tags(args.release_tags) if args.release_tags else None
         problems, index = build_index(args.dir, tags)
+        if index is not None and args.history:
+            add_history(index, args.dir, args.history, tags)
         label = args.dir
 
     if problems:
@@ -263,6 +334,7 @@ def main(argv=None):
                 source = f"--reference-blackwell {args.reference_blackwell} --ampere-dir {args.ampere_dir}"
             else:
                 source = f"--dir {args.dir}" + (f" --release-tags {args.release_tags}" if args.release_tags else "")
+                source += f" --history {args.history}" if args.history else ""
             print(f"{args.out}: out of date; run: python3 tools/build_ampere_bench_index.py {source} --out {args.out}")
             return 1
         print(f"{args.out}: up to date ({len(index['runs'])} runs)")

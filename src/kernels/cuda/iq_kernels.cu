@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -42,6 +43,7 @@
 #include "iq_kernels_down.cuh"
 #include "mxfp4_cpasync.cuh"
 #include "mxfp4_expert_staged.cuh"
+#include "iq_expert_rows.cuh"
 #include "mxfp4_sectors.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
@@ -480,6 +482,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
+    // the grid formats' own pair of kernels, on the architecture they were timed on
+    const bool iq_rows = ACT == Act::Relu2 && core::kCudaCC == 86 && !v1 && !g_old_kernels && iq_rows_usable(L);
     // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
     // capacities, including entry capacity so padded small plans with few entries still fall back.
     const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
@@ -506,7 +510,15 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     // a gateless MXFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
     const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
-    if (fused_relu2) {
+    if (iq_rows) {
+        const dim3 gr((unsigned) (L.n_ff / 32), (unsigned) std::min<long long>(gy, kIqGridGroups));
+        switch (L.gu_type) {
+#define IQ_UP_CASE(T) case T: native_gu_relu2_iq_kernel<T><<<gr, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+            IQ_ROWS_FMTS(IQ_UP_CASE)
+#undef IQ_UP_CASE
+            default: break;
+        }
+    } else if (fused_relu2) {
         const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
         if (sparse_dn)
             launch_pdl(native_gu_relu2_halfwarp_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
@@ -557,7 +569,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
     const bool sw_v1 = v1;
     if constexpr (ACT == Act::Relu2) {
-        if (!fused_relu2) {
+        if (!fused_relu2 && !iq_rows) {
             const dim3 gr((unsigned) ((nh + 255) / 256));
             if (sparse_dn && chain)
                 launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,
@@ -631,6 +643,14 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+    } else if (iq_rows) {
+        const dim3 gr((unsigned) (L.n_embd / 8), (unsigned) std::min<long long>(gy, kIqGridGroups));
+        switch (L.d_type) {
+#define IQ_DOWN_CASE(T) case T: native_down_iq_kernel<T><<<gr, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+            IQ_ROWS_FMTS(IQ_DOWN_CASE)
+#undef IQ_DOWN_CASE
+            default: break;
+        }
     } else launch_down(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync);
     check("native_expert_grouped/down");
 }

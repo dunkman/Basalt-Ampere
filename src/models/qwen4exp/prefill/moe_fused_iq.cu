@@ -20,7 +20,7 @@
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 //
-// v2 (IQ2/IQ3/IQ4_XS/Q4_K/Q8_0 gate/up, Q2_0/IQ4_NL/Q4_K/Q8_0 down).  The kernels above decode a stage's weights into shared
+// v2 (IQ2/IQ3/IQ4_XS/Q4_K/Q8_0 gate/up, IQ2/IQ3/Q2_0/IQ4_NL/Q4_K/Q8_0 down).  The kernels above decode a stage's weights into shared
 // memory for 64 routed rows, read each weight from global memory with 16-bit loads that touch one line per row, and
 // pay three float operations per output and 32 values.  v2 instead:
 //   - copies each weight row's raw GGUF bytes with 16-byte cp.async (from the 16-byte aligned chunks around them;
@@ -156,7 +156,9 @@ int v2_occ() {
         if (setup_v2<T_IQ2_XXS, true>(occ) && setup_v2<T_IQ2_XS, true>(occ) && setup_v2<T_IQ2_S, true>(occ) &&
             setup_v2<T_IQ3_XXS, true>(occ) && setup_v2<T_IQ3_S, true>(occ) && setup_v2<T_IQ4_XS, true>(occ) &&
             setup_v2<T_Q4_K, true>(occ) && setup_v2<T_Q8_0, true>(occ) && setup_v2<T_Q2_0, false>(occ) &&
-            setup_v2<T_IQ4_NL, false>(occ) && setup_v2<T_Q4_K, false>(occ) && setup_v2<T_Q8_0, false>(occ)) {
+            setup_v2<T_IQ4_NL, false>(occ) && setup_v2<T_Q4_K, false>(occ) && setup_v2<T_Q8_0, false>(occ) &&
+            setup_v2<T_IQ2_XXS, false>(occ) && setup_v2<T_IQ2_XS, false>(occ) && setup_v2<T_IQ2_S, false>(occ) &&
+            setup_v2<T_IQ3_XXS, false>(occ) && setup_v2<T_IQ3_S, false>(occ)) {
             d.v2 = 1;
             d.v2_occ = occ;
         } else {
@@ -178,7 +180,7 @@ bool v1_gu_covered(int t) {
 }
 bool v1_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL; }
 bool gu_covered(int t) { return v1_gu_covered(t) || t == T_Q4_K || t == T_Q8_0; }
-bool d_covered(int t) { return v1_d_covered(t) || t == T_Q4_K || t == T_Q8_0; }
+bool d_covered(int t) { return v1_d_covered(t) || t == T_Q4_K || t == T_Q8_0 || v2_book(t); }
 
 template <int T, bool GU, int TU = T>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
@@ -208,7 +210,7 @@ bool v2_gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS ||
            t == T_Q4_K || t == T_Q8_0;
 }
-bool v2_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q4_K || t == T_Q8_0; }
+bool v2_d_covered(int t) { return t == T_Q2_0 || t == T_IQ4_NL || t == T_Q4_K || t == T_Q8_0 || v2_book(t); }
 bool shape_supported(int n_embd, int n_ff) {
     return (n_embd == 2560 && n_ff == 640) || (n_embd == 2048 && n_ff == 512);
 }
@@ -329,6 +331,11 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
             case T_Q2_0: launch_v2<T_Q2_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
             case T_Q4_K: launch_v2<T_Q4_K, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
             case T_Q8_0: launch_v2<T_Q8_0, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ2_XXS: launch_v2<T_IQ2_XXS, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ2_XS: launch_v2<T_IQ2_XS, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ2_S: launch_v2<T_IQ2_S, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ3_XXS: launch_v2<T_IQ3_XXS, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
+            case T_IQ3_S: launch_v2<T_IQ3_S, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
             default: launch_v2<T_IQ4_NL, false>(gr, b, g, tb, ha, src, nullptr, dm, ctr + 1, s); break;
         }
     } else if (g.d_type == T_Q2_0) launch<T_Q2_0, false>(ww, g_d, b, g, tb, ha, src, nullptr, dm, s);

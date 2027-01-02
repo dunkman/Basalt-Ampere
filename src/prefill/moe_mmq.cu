@@ -403,7 +403,7 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
 }
 
 void load(int t, int64_t w_rows) {
-    if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
+    if (t == kMxfp8) return;   // (from sm_89 on mxfp8::run raises its shared memory at its first launch on a card)
     if (t == GGML_TYPE_MXFP4 && w_rows % 128 == 0) mxfp4_load();
     with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows); });
 }
