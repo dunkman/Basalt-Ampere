@@ -419,8 +419,8 @@ __device__ __forceinline__ void run_finishes(const F& f, const int* s_fin, int n
 /// first weights before its wait; without it the caller has waited for gate/up's h. Every thread of the block calls it;
 /// a caller that runs items in a loop puts a __syncthreads() between them.
 template<int TY, int K, class C, class F>
-// A fused finish reads out through its row view, so out may alias storage in f.
-__device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ H,
+// A fused finish reads out through its row view, so out may alias storage in f. False: no such tile in the plan.
+__device__ __forceinline__ bool down_item(const Plan& P, const NativeExpertLayout& L, const uint16_t* __restrict__ H,
                                           float* out, const F& f, bool fin, uint8_t* smem, int tile, int rblk, bool pdl) {
     __shared__ int s_t[3];
     __shared__ int s_arow[C::TT];
@@ -432,7 +432,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     if (tid < 32) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
     __syncthreads();
     const int gi = s_t[0];
-    if (gi < 0) return;
+    if (gi < 0) return false;
     const int e0 = s_t[1], n = s_t[2], n0 = rblk * C::ROWS;
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
     for (int r = tid; r < C::ROWS; r += C::NT) s_rowp[r] = blob + L.down_off + (size_t) (n0 + r) * C::ROWB;
@@ -476,7 +476,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
         case 3: if constexpr (C::TT >= 24) run(std::integral_constant<int, 3>{}); break;
         default: if constexpr (C::TT >= 32) run(std::integral_constant<int, 4>{}); break;
     }
-    if (!fin) return;
+    if (!fin) return true;
     // the tickets, a lane an entry of warp 0 (TT <= 32): the item's entries are in row order, so its segments come as
     // runs; each run's first lane counts it
     static_assert(C::TT <= 32, "an item's entries fit a warp");
@@ -508,6 +508,7 @@ __device__ __forceinline__ void down_item(const Plan& P, const NativeExpertLayou
     __syncthreads();
     const int nf = s_nfin;
     if (nf) run_finishes(f, s_fin, nf, tid, C::NT);
+    return true;
 }
 
 /// Down: work item blockIdx.x = tile * (n_embd / ROWS) + row block.
@@ -521,6 +522,27 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     down_item<TY, K, C, F>(P, L, H, out, f, fin, smem, tile, rblk, pdl);
 #else
     (void) P; (void) L; (void) H; (void) out; (void) f; (void) fin; (void) pdl;
+    __trap();
+#endif
+}
+
+/// Down without a finish, as a grid of fewer blocks than work items: a block takes every gridDim.x-th item. The tiles are
+/// numbered without gaps, so the first item past the plan's tiles ends a block's share. The same items, the same bits.
+template<int TY, int K, class C, class F>
+__global__ void __launch_bounds__(C::NT, 2) down_loop_kernel(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
+                                                             float* out, F f, int items, bool pdl) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t smem[];
+    const int nblk = (int) L.n_embd / C::ROWS;
+#pragma unroll 1
+    for (int item = (int) blockIdx.x; item < items; item += (int) gridDim.x) {
+        const bool first = item == (int) blockIdx.x;
+        if (!first) __syncthreads();
+        const int tile = item / nblk;
+        if (!down_item<TY, K, C, F>(P, L, H, out, f, false, smem, tile, item - tile * nblk, pdl && first)) break;
+    }
+#else
+    (void) P; (void) L; (void) H; (void) out; (void) f; (void) items; (void) pdl;
     __trap();
 #endif
 }
