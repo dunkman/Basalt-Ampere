@@ -288,6 +288,36 @@ int main() {
             Options given;
             given.spec_given = true;
             check(generate::room_after_rows(given, kv, true, experts, running, paged, own) == 0, "a given width keeps its rows");
+            // bare --prefill auto respects the one-card VRAM-resident cap (16K non-STQ, 32K STQ) even at large context
+            Options au;
+            au.prefill_auto = true;
+            au.prefill_auto_fit = true;
+            au.prefill_auto_max = 65536;
+            au.resident_cpu_experts = true;
+            au.max_context = 8192;
+            const int64_t cap_non_stq = generate::max_auto_prefill_chunk(1, true, false, 0);
+            const int64_t cap_stq = generate::max_auto_prefill_chunk(1, true, true, 0);
+            check(generate::one_chunk_tokens(au, 65536, cap_non_stq) == 16384,
+                  "bare auto clamps one_chunk_tokens to 16384 for non-STQ even at 64K context (and uses passed context)");
+            check(generate::one_chunk_tokens(au, 65536, cap_stq) == 32768,
+                  "bare auto clamps one_chunk_tokens to 32768 for STQ even at 64K context");
+            check(generate::one_chunk_tokens(au, 16669, cap_stq) == 16896,
+                  "short context rounds up to the 256-token grid below the auto cap");
+            au.prefill_auto_fit = false;   // explicit --prefill auto:65536
+            check(generate::one_chunk_tokens(au, 65536, cap_non_stq) == 65536,
+                  "explicit --prefill auto:N is not clamped by the bare-auto cap");
+            au.prefill_auto = false;
+            au.prefill_chunk = 12288;
+            check(generate::one_chunk_tokens(au, 65536, cap_non_stq) == 12288,
+                  "explicit --prefill N keeps its fixed chunk size");
+            // when a 32K chunk does not fit at one tile, fallback still protects 16K
+            constexpr int64_t own32k = (int64_t) (7600 * MiB), own16k = (int64_t) (4096 * MiB);
+            check(generate::own_read_room_with_fallback(own16k - reserve, own32k, own16k, reserve) == own16k + margin - reserve,
+                  "fallback protects 16K own buffers when 32K cannot fit at one tile");
+            check(generate::own_read_room_with_fallback(own32k - reserve, own32k, own16k, reserve) == own32k + margin - reserve,
+                  "when 32K fits at one tile, 32K room is kept rather than falling back");
+            check(generate::own_read_room_with_fallback(own16k - reserve - 1, own32k, own16k, reserve) == 0,
+                  "when neither 32K nor 16K fits at one tile, no room is asked");
         }
         o.resident_pin = false;
         o.prompt_cache = 0;

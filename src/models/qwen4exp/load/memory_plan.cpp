@@ -757,9 +757,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         core::SessionState pss;
         core::prompt_session_carve(g, want, g.n_expert_used, reinterpret_cast<void*>(uint64_t{1} << 20), pss, 0, -1);
         const int tile = std::min(basalt::kernels::verify_window_rows(o.batch, spec), basalt::kernels::kGlueMaxT);
-        own_read = generate::own_read_room(sizing_free - fixed - window_b(tile) - (int64_t) experts_bytes,
-                                           (int64_t) generate::own_read_bytes(g, pss, r, generate::one_chunk_tokens(r)),
-                                           (int64_t) c.reserve);
+        const int64_t one_card_chunk =
+            generate::max_auto_prefill_chunk(1, true, generate::is_stq_dequant(lay), lay.max_blob);
+        own_read = generate::own_read_room_for(sizing_free - fixed - window_b(tile) - (int64_t) experts_bytes, g, pss, r,
+                                               generate::one_chunk_tokens(r, want, one_card_chunk), (int64_t) c.reserve);
         delete[] pss.qsa_states;
     }
     const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,

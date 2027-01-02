@@ -239,10 +239,12 @@ int cache_size(Context& context) {
         // room: rows nobody asked for leave that room too
         const bool lone_read = o.serve && o.batch <= 1 && o.gpus.mode == basalt::program::GpuMode::One && stages.empty() &&
                                o.prefill_chunk > 0 && pf_borrow && !o.spec_given;
+        const auto& read_lay = basalt::kernels::cpu::expert_layout();
+        const int64_t one_card_chunk = max_auto_prefill_chunk(1, true, is_stq_dequant(read_lay), read_lay.max_blob);
         const int64_t own_read =
-            lone_read ? own_read_room((int64_t) free_b - fixed - window_b(std::min(want, basalt::kernels::kGlueMaxT)) -
-                                          (int64_t) expert_total_bytes,
-                                      (int64_t) own_read_bytes(g, ss, o, one_chunk_tokens(o)), reserve_b)
+            lone_read ? own_read_room_for((int64_t) free_b - fixed - window_b(std::min(want, basalt::kernels::kGlueMaxT)) -
+                                              (int64_t) expert_total_bytes,
+                                          g, ss, o, one_chunk_tokens(o, o.max_context, one_card_chunk), reserve_b)
                       : 0;
         const auto rows_for = [&](int64_t read) {
             return auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
