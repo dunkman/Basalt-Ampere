@@ -182,6 +182,7 @@ bool PromptPath::init(std::string& err) {
     }
     blas_ = h;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+    if (kPreSm89) probe_dense_products();
     routed_measure();
     return open_bounce(err);
 }

@@ -430,9 +430,6 @@ int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream);
-/// Prompt-chunk attention: every test above with the same row kernel regardless of how many rows share the launch.
-void sdsa_attend_rows_prompt(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
-                             int top_k, float scale, const SdsaCache& c, float* out, void* stream);
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

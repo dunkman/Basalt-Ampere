@@ -424,8 +424,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                                           w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
                 }
                 prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows_prompt(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale,
-                                        att_sc, att + (size_t) g0 * qd, stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
+                                 att + (size_t) g0 * qd, stream_);
             }
             if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
             start_row = nr_panel;
@@ -472,8 +472,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             }
             if (!use_q8) {   // a prompt chunk: a block per row, no chunk scratch
                 prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows_prompt(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale,
-                                        att_sc, att + (size_t) g0 * qd, stream_);
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
+                                 att + (size_t) g0 * qd, stream_);
             }
         }
     };

@@ -315,12 +315,15 @@ private:
     int32_t* iq_host_ = nullptr;    // page-locked [iq_host_ints()]
     std::unique_ptr<prefill::mmq::Context> mmq_;
     void *xq_int8_ = nullptr, *xq_h_ = nullptr;
-    // dense MXFP8 below sm_89 (dense_bf16; dense_f16 is the alternate FP16 kernel): the MLP's H, one slice of the rows
-    // and one of the expanded weights
+    // dense MXFP8 below sm_89: the MLP's H, one slice of the rows and one of the expanded weights; the faster of
+    // the two products is chosen by a start-up probe
     float* h_ = nullptr;
+    void probe_dense_products();
+    void dense_product(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     void dense_f16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     void dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     uint16_t *dense_x_ = nullptr, *dense_w_ = nullptr;
+    bool use_dense_bf16_ = false;
     // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;

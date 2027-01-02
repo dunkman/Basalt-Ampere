@@ -724,38 +724,6 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     check("sdsa_attend_rows");
 }
 
-void sdsa_attend_rows_prompt(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
-                             int top_k, float scale, const SdsaCache& c, float* out, void* stream) {
-    if (rows <= 0) return;
-    if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend_rows_prompt: too many heads");
-#if BASALT_CUDA_CC < 90
-    if (heads == kSdsaMaxHeads) {
-        const cudaStream_t st = (cudaStream_t) stream;
-        const int64_t cs = kv_stride(c);
-        switch (c.fmt) {
-            case KvFmt::Fp8:
-                attend_rows_kernel<KvFmt::Fp8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-                break;
-            case KvFmt::Int8:
-                attend_rows_kernel<KvFmt::Int8, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-                break;
-            case KvFmt::Bf16:
-                attend_rows_kernel<KvFmt::Bf16, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-                break;
-            default:
-                sdsa_attend_rows(q, ld_q, pos, sel, rows, heads, top_k, scale, c, out, stream);
-                return;
-        }
-        check("sdsa_attend_rows_prompt");
-        return;
-    }
-#endif
-    sdsa_attend_rows(q, ld_q, pos, sel, rows, heads, top_k, scale, c, out, stream);
-}
-
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
                  const uint8_t* const* row_kv) {
