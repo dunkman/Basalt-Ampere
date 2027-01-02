@@ -507,17 +507,24 @@ uint64_t position_bytes(const Geometry& g, const Options& o) {
 
 uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
 
-uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd,
+                             uint64_t avail, uint64_t headroom) {
     const int rows = window_rows(o.sessions);
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
-    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) +
-                 one(chunk_bytes(g, prompt_chunk_rows(g, o.max_context)));
+    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows));
     if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
     if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
-    return b;
+    int chunk_rows = prompt_chunk_rows(g, o.max_context);
+    if (avail > 0) {
+        const uint64_t free_for_chunk = avail > b ? avail - b : 0;
+        const uint64_t min_free = std::max<uint64_t>(kChunkHeadroom, headroom);
+        chunk_rows = choose_chunk_rows(chunk_rows, kMinChunk, (size_t) free_for_chunk, (size_t) min_free,
+                                       [&](int r) { return (size_t) one(chunk_bytes(g, (size_t) r)); });
+    }
+    return b + one(chunk_bytes(g, (size_t) chunk_rows));
 }
 
 uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols) {
