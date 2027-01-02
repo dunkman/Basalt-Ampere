@@ -312,6 +312,11 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
 
+On one card a prompt read of 256 tokens or more takes the fused int8 path too where every expert is on the card and the read's buffers
+fit in the free VRAM (not under `--reproducible`); the other reads take it from 2,048 tokens on by default, later on a slower link or
+with a second card. Against the path it replaces there, over the suite's conversations up to 5,120 tokens (RTX 3090):
+the 339 with prompts under 256 tokens are byte-identical, and the 71 longer ones move by `+0.000617 ± 0.000328` KLD and `-0.074 ± 0.060` points top-1.
+
 ### Native GGUF GSQ-RCO `IQ3_XXS` (fused int8 v2 prefill with i-quant down rows)
 
 Scored over the full [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, `--max-context 36864`, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing the fused int8 v2 prompt path with the MMQ prompt path on the same pack (`IQ2` and `IQ3` rows; 39 of 40 layers take v2, the layer with `IQ1_M` gate/up rows stays on MMQ), 7,000 experts resident in both. On the test card the v2 path starts at prompt chunks of 5,120 tokens, which only the 7 long conversations reach. For the run over all conversations a test build lowered that threshold to 65 tokens, so that shorter prompts take the v2 path too.

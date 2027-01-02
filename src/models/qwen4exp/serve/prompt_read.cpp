@@ -422,6 +422,17 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
     return want;
 }
 
+// The layout of a read with buffers of its own that finds every expert in its slot: nothing streams, so the shallowest
+// ring and the kernels of a streamed read.  Not under --reproducible: whether a read gets buffers of its own follows
+// the free VRAM, and the two paths round differently.  The caller puts the ring depth and the flag back.
+bool Engine::set_home_read(const PfPart& p) {
+    const bool home = basalt::prefill::Prefill::set_resident_read(
+        !o.reproducible && !multi_gpu && !peer.valid() && xpeers.empty() && p.cache == &xcache &&
+        experts_home(host_res, 0, g.n_layers * g.n_expert));
+    if (home) basalt::prefill::Prefill::set_ring_depth(0);
+    return home;
+}
+
 std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t tokens) {
     if (pf_parts.empty()) return 0;
     if (pf_parts.size() != 1 || !stages.empty()) return std::nullopt;
@@ -430,7 +441,13 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t token
     if (keep_loan) return std::nullopt;
     PfPart& p = pf_parts[0];
     const basalt::core::OnDevice on(p.dev);
-    const uint64_t need = chunk > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk) : 0;
+    if (chunk <= 0) return std::nullopt;
+    const bool home = set_home_read(p);   // as lend() lays it out
+    const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk);
+    if (home) {
+        basalt::prefill::Prefill::set_ring_depth(kFullRing);
+        basalt::prefill::Prefill::set_resident_read(false);
+    }
     if (need == 0) return std::nullopt;
     // a held region passes unless a read of several chunks may have taken it with the one-chunk headroom
     if (p.own_bytes >= need && (o.batch > 1 || tokens <= chunk)) return 0;
@@ -473,7 +490,12 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
-    struct RingReset { ~RingReset() { basalt::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
+    struct RingReset {
+        ~RingReset() {
+            basalt::prefill::Prefill::set_ring_depth(kFullRing);
+            basalt::prefill::Prefill::set_resident_read(false);
+        }
+    } ring_reset;
     int64_t cap = rt_.read_cap();
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
@@ -536,17 +558,19 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (!keep_loan && !rt_.warm_loan && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
-            uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+            using Prefill = basalt::prefill::Prefill;
+            const bool home = rt_.set_home_read(p);   // at the shallowest ring already
+            uint64_t need = Prefill::bytes_needed(rt_.g, *p.ses, want);
             // With every expert in the cache a read streams none, so the shallow ring costs it nothing: one chunk in
             // the only slot takes it where its buffers do not fit at the full depth, before it lends a slot.
             uint64_t need_shallow = 0;
             static_assert(kOwnShallowRing == Engine::kRingDecoding, "the start prices the shallow ring a read takes here");
             const bool one_card = !rt_.multi_gpu && !rt_.peer.valid() && rt_.xpeers.empty();
-            if (!beside_ && one_card && rt_.o.batch <= 1 && tokens <= want && ring_now > rt_.kRingDecoding &&
+            if (!home && !beside_ && one_card && rt_.o.batch <= 1 && tokens <= want && ring_now > rt_.kRingDecoding &&
                 p.cache->slots() >= (int64_t) rt_.g.n_layers * rt_.g.n_expert) {
-                basalt::prefill::Prefill::set_ring_depth(rt_.kRingDecoding);
-                need_shallow = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
-                basalt::prefill::Prefill::set_ring_depth(kFullRing);
+                Prefill::set_ring_depth(rt_.kRingDecoding);
+                need_shallow = Prefill::bytes_needed(rt_.g, *p.ses, want);
+                Prefill::set_ring_depth(kFullRing);
             }
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             bool mem_read = false;
@@ -587,7 +611,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 }
             }
             // the depth of this read's layout on a region of its own; the loan below is always at `ring_now`
-            int own_ring = ring_now;
+            int own_ring = (int) Prefill::ring_slots_for(want);
             if (shallow) {
                 basalt::prefill::Prefill::set_ring_depth(rt_.kRingDecoding);
                 need = need_shallow;
@@ -602,7 +626,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                     if (!refill_one(p, e)) return false;
                     rt_.res_upload();
                 }
-                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != own_ring) {
+                if (!p.own_now || want != p.sp->chunk() || p.sp->ring_depth() != own_ring ||
+                    p.sp->layout_stream_min() != Prefill::stream_min_now()) {
                     if (!p.sp->relayout(want, p.own, need, e)) {
                         // the layout did not bind on the region: the read lends cache slots below
                         basalt::log::warn("basalt batch", "a read cannot lay its buffers "
@@ -621,6 +646,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 }
             }
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
+            Prefill::set_resident_read(false);
+            Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
             if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
             basalt::log::info("basalt batch", "a read lends cache slots for a part of "
