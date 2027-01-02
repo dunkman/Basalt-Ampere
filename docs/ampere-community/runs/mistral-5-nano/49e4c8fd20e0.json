@@ -1,0 +1,47 @@
+{
+  "submitter": "privat",
+  "date": "2027-01-01",
+  "commit": "2b32ce9dc8",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "A30",
+      "vram_gib": 24,
+      "power_w": 165,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 20.0,
+      "sm_mhz": 1440,
+      "mem_mhz": 1215
+    },
+    {
+      "name": "A30",
+      "vram_gib": 24,
+      "power_w": 165,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 23.2,
+      "sm_mhz": 1440,
+      "mem_mhz": 1215
+    }
+  ],
+  "ram_gib": 377,
+  "cpu": "Intel Xeon Gold 6338, 64 cores",
+  "ram_gbps": 169.4,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4023.2,
+  "prefill_64k_tps": 4177.9,
+  "decode_tps": 339.7,
+  "decode_conv_tps": 140.3,
+  "decode_struct_tps": 584.6,
+  "decode_prose_tps": 134.4,
+  "accept_conv_pct": 44.7,
+  "accept_struct_pct": 96.8,
+  "accept_prose_pct": 46.9,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 18.3,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 59375 --kv int8"
+}
