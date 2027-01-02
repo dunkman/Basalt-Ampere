@@ -305,7 +305,7 @@ void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y
 // Gate/up streams twice as many weights as down, so it takes a deeper pipeline once enough pairs are present.
 template<int K, int T, int R, int S> using Nv = xt::Cfg<xt::kNvfp4, K, T, R, S>;
 
-// A decode window's 2048 x 512 experts (under kMxMid pairs) on sm_86 keep 64 rows over three stages in both products: the
+// A decode window's 2048 x 512 experts (under kMxMid pairs) keep 64 rows over three stages in both products: the
 // deeper gate/up pipeline and the 128-row down hold so much shared memory that few blocks fit an SM together.
 bool narrow_shape(const Experts& e, const TilePlan& p) {
     return BASALT_CUDA_CC == 86 && e.hidden == kHidden && e.ff == kFf && p.pairs < kMxMid;

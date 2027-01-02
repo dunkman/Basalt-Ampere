@@ -383,7 +383,7 @@ int main(int argc, char** argv) {
             report("gate_up_tile", "double, f16 activations", sh, 2e-3, hmax);
             report("down_tile", "double, the kernel's f16 h", sy, 1e-4, ymax);
         }
-        // invariance: row 5 alone, then inside windows of 3 to 128 rows (sm_86: the narrow shapes up to 15, the wide ones above)
+        // invariance: row 5 alone, then inside windows of 3 to 128 rows, which cover both the narrow and the wide tile shapes
         int bad_t = 0;
         for (const int spread : {E, 12}) {
             const auto all = choices(RW, spread);
