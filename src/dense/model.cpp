@@ -5,6 +5,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
+#include "chunk_plan.hpp"
 #include "internal.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -362,19 +363,20 @@ bool Model::ready_products(std::string& err) {
     return true;
 }
 
-bool Model::ensure_chunk(std::string& err, bool is_stage) {
+bool Model::ensure_chunk(std::string& err, bool is_stage, size_t headroom) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
     // Layer and prompt splits size their hand-offs by kChunk. On one card, try only rows the context can hold,
-    // then smaller standard widths if the workspaces do not fit or leave kChunkHeadroom for the decode graphs.
+    // then smaller standard widths if the workspaces do not fit or leave headroom for the decode graphs and KV pool.
     const bool fixed_chunk = is_stage || split || prompt_split;
     const int max_rows = fixed_chunk ? kChunk : prompt_chunk_rows(gg, o.max_context);
+    const size_t min_free = std::max<size_t>(kChunkHeadroom, headroom);
     int rows = max_rows;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
         const bool fixed = fixed_chunk || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
-        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
+        if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= min_free))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
             if (is_stage) err += " on the receiving card (try a smaller share with --gpu-share)";
@@ -505,17 +507,24 @@ uint64_t position_bytes(const Geometry& g, const Options& o) {
 
 uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (1ull << 30); }
 
-uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd,
+                             uint64_t avail, uint64_t headroom) {
     const int rows = window_rows(o.sessions);
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
-    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) +
-                 one(chunk_bytes(g, prompt_chunk_rows(g, o.max_context)));
+    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows));
     if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
     if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
-    return b;
+    int chunk_rows = prompt_chunk_rows(g, o.max_context);
+    if (avail > 0) {
+        const uint64_t free_for_chunk = avail > b ? avail - b : 0;
+        const uint64_t min_free = std::max<uint64_t>(kChunkHeadroom, headroom);
+        chunk_rows = choose_chunk_rows(chunk_rows, kMinChunk, (size_t) free_for_chunk, (size_t) min_free,
+                                       [&](int r) { return (size_t) one(chunk_bytes(g, (size_t) r)); });
+    }
+    return b + one(chunk_bytes(g, (size_t) chunk_rows));
 }
 
 uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols) {
@@ -531,11 +540,17 @@ namespace {
 // left past the reserve, the prompt workspaces still to be placed, and a spare for what the engine allocates later: the
 // batch windows' graphs, the image encoder's per-request buffers)
 uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); }
-uint64_t pool_room(const Model& m, uint64_t reserve) {
+uint64_t pool_room(const Model& m, uint64_t reserve, uint64_t min_pool = 0) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const int rows = m.split || m.prompt_split ? kChunk : prompt_chunk_rows(m.g, m.o.max_context);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, rows));
+    const uint64_t base_spare = reserve + pool_spare_bytes(m.o);
+    int rows = m.split || m.prompt_split ? kChunk : prompt_chunk_rows(m.g, m.o.max_context);
+    if (!m.chunk_ready && !m.split && !m.prompt_split) {
+        const uint64_t need = base_spare + std::max<uint64_t>(min_pool, kChunkHeadroom);
+        rows = choose_chunk_rows(rows, kMinChunk, free_b, (size_t) need,
+                                 [&](int r) { return chunk_bytes(m.g, (size_t) r); });
+    }
+    const uint64_t spare = base_spare + (m.chunk_ready ? 0 : chunk_bytes(m.g, (size_t) rows));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -583,13 +598,16 @@ uint64_t pool_conv_bytes(const Model& m, int64_t p) {
 bool room_for_session(Model& m, uint64_t reserve) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= pool_conv_bytes(m, m.o.max_context);
+    const uint64_t need = pool_conv_bytes(m, m.o.max_context);
+    return pool_room(m, reserve, need) >= need;
 }
 
 bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
-    if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
+    const uint64_t min_pool = pool_conv_bytes(m, m.o.max_context);
+    const size_t need = (size_t) (reserve + pool_spare_bytes(m.o) + min_pool);
+    if (!m.ensure_chunk(err, false, need)) return false;   // step down prompt chunks when VRAM is tight for the KV pool
     const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
     const core::KvFloorPlan one{1, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(m, p); }};

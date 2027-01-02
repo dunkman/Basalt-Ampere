@@ -273,7 +273,11 @@ uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols);
 int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
 /// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
 /// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
-uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
+/// Device scratch allocated at startup. When `avail > 0`, sizes the single-card prompt chunk with
+/// `choose_chunk_rows()` against `avail` (free VRAM after weights/copies) and `headroom` (reserve +
+/// pool spare + minimum KV pool), matching `ensure_chunk()` and `size_kv_pool()`.
+uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd,
+                             uint64_t avail = 0, uint64_t headroom = 0);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing
