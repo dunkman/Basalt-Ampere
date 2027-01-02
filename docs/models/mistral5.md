@@ -109,7 +109,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   a short read found no room for its buffers, until a longer read that is not in slices finds room.
   With more than one slot the chunks end at multiples of 16,384 positions wherever the read starts. While no slot decodes, the server
   hands the read over a pass at a time rather than a chunk at a time, so its chunks share passes as with one slot.
-  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
+  The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); below
+  `sm_89` a start-up probe times the exact BF16 cuBLAS product and the scaled FP16 product on the card and uses the faster one; `--reproducible` skips the probe and keeps the scaled FP16 product. The experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
   When even a 512-row chunk does not fit beside two layers' staging, the read runs as decode windows. With

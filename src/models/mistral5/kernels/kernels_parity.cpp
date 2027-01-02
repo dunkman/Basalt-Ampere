@@ -410,6 +410,11 @@ void test_gdp(int steps = 3, int heads = 24) {
             for (int v = 0; v < kGdpV; ++v) yref[((size_t) r * H + h) * kGdpV + v] = t[v] / std::sqrt(ss / kGdpV + 1e-5) * gw[h * kGdpV + v];
         }
     expect(rel_err(host(d_y, yref.size()), yref, 1e-2) < 1e-4, "gdp_gate_norm");
+    float* d_y_inplace = zeros<float>(oref.size());
+    cudaMemcpy(d_y_inplace, d_out, oref.size() * sizeof(float), cudaMemcpyDeviceToDevice);
+    gdp_gate_norm(d_y_inplace, d_g, ld, d_gw, 1e-5f, R, s, d_y_inplace, nullptr, GdpCodes::Q8_1, nullptr);
+    expect(host(d_y_inplace, oref.size()) == host(d_y, yref.size()), "gdp_gate_norm: in-place x == y is bitwise separate output");
+    cudaFree(d_y_inplace);
     for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,
                     (void*) d_S, (void*) d_out, (void*) d_S1, (void*) d_o1, (void*) d_g, (void*) d_gw, (void*) d_y})
         cudaFree(p);

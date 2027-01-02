@@ -61,10 +61,122 @@ void PromptPath::dense_f16(const Mx8& m, const float* x, int rows, float* y, cud
     }
 }
 
+// y [rows][m.rows] = x [rows][m.K] . m^T: the weights and the rows in slices that fit the two working buffers, both
+// rounded to BF16 and multiplied by cuBLAS.
+void PromptPath::dense_bf16(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    const int64_t K = m.K, fit = kDenseBytes / (2 * K);
+    const int64_t n_step = fit / 16 * 16;
+    for (int64_t n0 = 0; n0 < m.rows; n0 += n_step) {
+        const int64_t n = std::min(n_step, m.rows - n0);
+        mx::dequant_weights_bf16(m.w + (size_t) n0 * (K / 128) * 132, n, K, dense_w_, st);
+        for (int r = 0; r < rows; r += (int) fit) {
+            const int part = (int) std::min<int64_t>(fit, rows - r);
+            bk::f32_to_bf16_bulk(x + (size_t) r * K, dense_x_, (int64_t) part * K, st);
+            gemm_xb(dense_w_, n, K, dense_x_, part, y + (size_t) r * m.rows + n0, m.rows, false, st);
+        }
+    }
+}
+
+void PromptPath::dense_product(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
+    if (use_dense_bf16_) dense_bf16(m, x, rows, y, st);
+    else dense_f16(m, x, rows, y, st);
+}
+
+void PromptPath::probe_dense_products() {
+    constexpr int n = 4096, K = 3072, rows = 512, blocks = K / 128;
+    const size_t wb = (size_t) n * blocks * 132, xb = (size_t) rows * K;
+    void *dw = nullptr, *dx = nullptr, *dy = nullptr, *ws = nullptr;
+    uint16_t *hw = nullptr, *hx = nullptr, *dwb = nullptr, *dxb = nullptr;
+    float *sw = nullptr, *sx = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    bool ok = true;
+    const auto cleanup = [&] {
+        if (e0) cudaEventDestroy(e0);
+        if (e1) cudaEventDestroy(e1);
+        for (void* p : {dw, dx, dy, ws, (void*) hw, (void*) hx, (void*) dwb, (void*) dxb, (void*) sw, (void*) sx})
+            if (p) cudaFree(p);
+    };
+    const auto alloc = [&](auto& p, size_t bytes) {
+        if (!ok) return;
+        if (cudaMalloc(reinterpret_cast<void**>(&p), bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    };
+    alloc(dw, wb), alloc(dx, xb * 4), alloc(dy, (size_t) rows * n * 4), alloc(ws, kBlasWorkspace);
+    alloc(hw, (size_t) n * K * 2), alloc(sw, (size_t) n * 4), alloc(sx, (size_t) rows * 4), alloc(hx, xb * 2);
+    alloc(dwb, (size_t) n * K * 2), alloc(dxb, xb * 2);
+    if (ok) {
+        std::vector<uint8_t> w(wb);
+        for (int r = 0; r < n; ++r)
+            for (int b = 0; b < blocks; ++b) {
+                uint8_t* p = w.data() + ((size_t) r * blocks + b) * 132;
+                for (int q = 0; q < 4; ++q) p[q] = 127;
+                for (int i = 0; i < 128; ++i) p[4 + i] = (uint8_t) (0x38 + ((r + i) & 7));
+            }
+        std::vector<float> x(xb);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = (float) ((int) (i % 17) - 8) * 0.01f;
+        if (cudaMemcpy(dw, w.data(), wb, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(dx, x.data(), xb * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    }
+    const cublasHandle_t h = (cublasHandle_t) blas_;
+    bool run_ok = ok && cublasSetWorkspace(h, ws, kBlasWorkspace) == CUBLAS_STATUS_SUCCESS &&
+                  cublasSetStream(h, nullptr) == CUBLAS_STATUS_SUCCESS;
+    const auto fp16 = [&] {
+        d16::scale_weights((const uint8_t*) dw, n, K, (uint16_t*) hw, sw, nullptr);
+        d16::scale_rows((const float*) dx, rows, K, (uint16_t*) hx, sx, nullptr);
+        d16::product((const uint16_t*) hw, sw, n, K, (const uint16_t*) hx, sx, rows, (float*) dy, n, nullptr);
+    };
+    const auto bf16 = [&] {
+        mx::dequant_weights_bf16((const uint8_t*) dw, n, K, (uint16_t*) dwb, nullptr);
+        bk::f32_to_bf16_bulk((const float*) dx, (uint16_t*) dxb, xb, nullptr);
+        const float one = 1.0f, zero = 0.0f;
+        if (cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, K, &one, (const uint16_t*) dwb, CUDA_R_16BF, K,
+                         (const uint16_t*) dxb, CUDA_R_16BF, K, &zero, (float*) dy, CUDA_R_32F, n,
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
+            run_ok = false;
+    };
+    if (run_ok) {
+        for (int i = 0; i < 2; ++i) fp16(), bf16();
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            (void) cudaGetLastError();
+            run_ok = false;
+        }
+    }
+    const auto time_us = [&](auto&& f) {
+        constexpr int iters = 5;
+        cudaEventRecord(e0);
+        for (int i = 0; i < iters; ++i) f();
+        cudaEventRecord(e1);
+        float ms = 0;
+        if (cudaEventSynchronize(e1) != cudaSuccess || cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) {
+            (void) cudaGetLastError();
+            run_ok = false;
+            return -1.0f;
+        }
+        return ms * 1000.0f / iters;
+    };
+    if (run_ok) {
+        const float tf = time_us(fp16), tb = time_us(bf16);
+        if (run_ok && tf > 0 && tb > 0) {
+            use_dense_bf16_ = tb * 1.02f < tf;
+            basalt::log::info("basalt mistral5", "dense products below sm_89: BF16 cuBLAS %.0f us, FP16 %.0f us; using %s",
+                              tb, tf, use_dense_bf16_ ? "BF16" : "FP16");
+        }
+    }
+    if (!run_ok) basalt::log::warn("basalt mistral5", "dense product probe failed; using the FP16 kernel");
+    (void) cublasSetWorkspace(h, nullptr, 0);
+    cleanup();
+}
+
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st, void* planes) {
     if (kPreSm89) {
         if (!x) throw std::runtime_error("mistral5 prompt: FP32 rows are required below sm_89");
-        return dense_f16(m, x, rows, y, st);
+        return dense_product(m, x, rows, y, st);
     }
     if (!planes) planes = y == w_->upd ? out_act_ : act_;
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
@@ -127,13 +239,13 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
-    if (kPreSm89) {   // H in FP32, with both dense products on the FP16 fallback
+    if (kPreSm89) {   // H in FP32, with both dense products on the probed product (BF16 or scaled FP16)
         if (!x) throw std::runtime_error("mistral5 prompt: FP32 MLP input is required below sm_89");
         for (int r = 0; r < rows; r += (int) kInt8Rows) {
             const int part = (int) std::min<int64_t>(kInt8Rows, rows - r);
-            dense_f16(up, x + (size_t) r * up.K, part, h_, st);
+            dense_product(up, x + (size_t) r * up.K, part, h_, st);
             relu2(h_, h_, (int64_t) part * up.rows, m_.geo().clamp, st);
-            dense_f16(down, h_, part, y + (size_t) r * down.rows, st);
+            dense_product(down, h_, part, y + (size_t) r * down.rows, st);
         }
         return;
     }
