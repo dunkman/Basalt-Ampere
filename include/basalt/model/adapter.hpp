@@ -685,6 +685,15 @@ public:
         (void) rows; (void) n_rows; (void) at;
         return {Status::NotImplemented, "this model takes no input rows"};
     }
+    /// Opt-in ring capture of final normed hidden rows read by decode windows.
+    virtual Result set_hidden_capture(bool on, int& capacity) {
+        (void) on; capacity = 0;
+        return {Status::NotImplemented, "this model keeps no hidden rows"};
+    }
+    virtual Result read_hidden_rows(int64_t pos, int n_rows, float* out) {
+        (void) pos; (void) n_rows; (void) out;
+        return {Status::NotImplemented, "this model keeps no hidden rows"};
+    }
     /// Adjacent complete pictures of one shape within a checkpoint interval. NotImplemented means no session state changed and the
     /// caller may feed the first picture through prefill_embeddings.
     virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {});

@@ -60,6 +60,8 @@ public:
     bool copy_drafts() const override { return max_window() > 1; }
     int input_row_capacity() const override { return m_.w.n_input_rows; }
     Result set_input_rows(const float* rows, int n_rows, int at) override;
+    Result set_hidden_capture(bool on, int& capacity) override;
+    Result read_hidden_rows(int64_t pos, int n_rows, float* out) override;
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
     int block_width(int n) const;
     // session_draft.cpp
@@ -199,6 +201,11 @@ private:
     const Geometry& g_;
     SessionState st_;
     int32_t* h_picks_ = nullptr;
+    static constexpr int kHiddenKept = 1024;
+    float* h_hidden_ = nullptr;           // opt-in page-locked ring [kHiddenKept][n_embd], row pos % kHiddenKept
+    float* own_hid_ = nullptr;            // st_.hid when no drafter owns it
+    std::vector<int64_t> hidden_pos_;     // position stored in each ring row, -1 when empty
+    void keep_hidden(int64_t pos, int T, cudaStream_t s);
     bool drafter_ = false, block_ = false;
     int n_draft_ = 0;
     kernels::DraftTree h_dtree_{};

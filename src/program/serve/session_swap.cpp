@@ -334,6 +334,41 @@ void SessionRuntime::rows_command(const std::string& cmd) {
     std::fflush(stdout);
 }
 
+// HID ON | HID OFF | HID <pos> <count> <file>: opt-in capture and export of final normed hidden rows.
+void SessionRuntime::hidden_command(const std::string& cmd) {
+    if (cmd == "HID ON" || cmd == "HID OFF") {
+        if (solo_busy || batch_on()) {
+            std::printf("HID ERR a request is running\n");
+        } else {
+            int cap = 0;
+            const basalt::model::Result r = session().set_hidden_capture(cmd == "HID ON", cap);
+            if (r.ok()) std::printf("HID OK %d\n", cap);
+            else std::printf("HID ERR %s\n", r.message.c_str());
+        }
+        std::fflush(stdout);
+        return;
+    }
+    long long pos = -1;
+    int count = 0, name = 0;
+    std::string why;
+    if (std::sscanf(cmd.c_str(), "HID %lld %d %n", &pos, &count, &name) != 2 || name == 0 || pos < 0 || count < 1 || count > 1024) {
+        why = "want HID ON, HID OFF, or HID <pos> <count> <file>";
+    } else {
+        std::vector<float> rows((size_t) count * (size_t) model_.desc().n_embd);
+        if (const basalt::model::Result r = session().read_hidden_rows(pos, count, rows.data()); !r.ok()) {
+            why = r.message;
+        } else {
+            std::FILE* f = std::fopen(cmd.c_str() + name, "wb");
+            bool whole = f != nullptr && std::fwrite(rows.data(), sizeof(float), rows.size(), f) == rows.size();
+            if (f != nullptr) whole = std::fclose(f) == 0 && whole;
+            if (!whole) why = "writing the file failed";
+        }
+    }
+    if (why.empty()) std::printf("HID OK %d\n", count);
+    else std::printf("HID ERR %s\n", why.c_str());
+    std::fflush(stdout);
+}
+
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>

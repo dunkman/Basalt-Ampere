@@ -99,6 +99,68 @@ Result Session::set_input_rows(const float* rows, int n_rows, int at) {
     return {};
 }
 
+Result Session::set_hidden_capture(bool on, int& capacity) {
+    capacity = 0;
+    if (!on) {
+        if (h_hidden_) {
+            if (st_.stream) cudaStreamSynchronize(st_.stream);
+            cudaFreeHost(h_hidden_);
+            h_hidden_ = nullptr;
+        }
+        hidden_pos_.clear();
+        if (own_hid_) {
+            if (st_.hid == own_hid_) st_.hid = nullptr;
+            cudaFree(own_hid_);
+            own_hid_ = nullptr;
+        }
+        return {};
+    }
+    if (!h_hidden_) {
+        const size_t H = (size_t) g_.n_embd;
+        if (cudaHostAlloc((void**) &h_hidden_, kHiddenKept * H * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+            h_hidden_ = nullptr;
+            return fail(m_.o.arch + ": out of page-locked memory for hidden rows");
+        }
+        if (!st_.hid && cudaMalloc((void**) &own_hid_, (size_t) kWindow * H * sizeof(float)) != cudaSuccess) {
+            cudaFreeHost(h_hidden_);
+            h_hidden_ = nullptr;
+            own_hid_ = nullptr;
+            return fail(m_.o.arch + ": out of device memory for hidden rows");
+        }
+        if (!st_.hid) st_.hid = own_hid_;
+    }
+    hidden_pos_.assign(kHiddenKept, -1);
+    capacity = kHiddenKept;
+    return {};
+}
+
+// Copies go out on the window's stream ahead of its picks: whoever receives the picks has the rows.
+void Session::keep_hidden(int64_t pos, int T, cudaStream_t s) {
+    if (!h_hidden_ || !st_.hid) return;
+    const size_t H = (size_t) g_.n_embd;
+    for (int t = 0; t < T;) {
+        const int at = (int) ((pos + t) % kHiddenKept);
+        const int n = std::min(T - t, kHiddenKept - at);
+        const bool ok = cudaMemcpyAsync(h_hidden_ + (size_t) at * H, st_.hid + (size_t) t * H,
+                                        (size_t) n * H * sizeof(float), cudaMemcpyDeviceToHost, s) == cudaSuccess;
+        for (int i = 0; i < n; ++i) hidden_pos_[(size_t) (at + i)] = ok ? pos + t + i : -1;
+        t += n;
+    }
+}
+
+Result Session::read_hidden_rows(int64_t pos, int n_rows, float* out) {
+    if (!h_hidden_ || out == nullptr || pos < 0 || n_rows < 1 || n_rows > kHiddenKept)
+        return fail(m_.o.arch + ": no such hidden rows");
+    const size_t H = (size_t) g_.n_embd;
+    for (int i = 0; i < n_rows; ++i) {
+        const size_t at = (size_t) ((pos + i) % kHiddenKept);
+        if (hidden_pos_[at] != pos + i)
+            return fail(m_.o.arch + ": the hidden row of position " + std::to_string(pos + i) + " is not kept");
+        std::memcpy(out + (size_t) i * H, h_hidden_ + at * H, H * sizeof(float));
+    }
+    return {};
+}
+
 Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid image_grid,
                                    const model::PrefillCallbacks&) {
     if (n_rows == 0) return {};

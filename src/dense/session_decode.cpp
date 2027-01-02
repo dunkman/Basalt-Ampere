@@ -72,6 +72,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     // A tree whose every node extends its predecessor is the ordinary causal window.
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
+    keep_hidden(r.pos, T, st_.stream);
     draw(T);
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
@@ -269,6 +270,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
         cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     if (st_.hid)
         cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+    keep_hidden(r.pos, (int) T, v.stream);
     cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;

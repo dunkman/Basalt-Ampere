@@ -276,6 +276,10 @@ Flow Runtime::dispatch() {
         rows_command(line);
         return Flow::next;
     }
+    if (line == "HID ON" || line == "HID OFF" || line.rfind("HID ", 0) == 0) {   // HID ON|OFF | HID <pos> <count> <file>
+        hidden_command(line);
+        return Flow::next;
+    }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
         const BusyScope busy_scope("encode");

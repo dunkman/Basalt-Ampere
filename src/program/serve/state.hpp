@@ -251,6 +251,7 @@ public:
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
     virtual void rows_command(const std::string&) {}
+    virtual void hidden_command(const std::string&) {}
     /// Forgets held conversations whose token ids may refer to overwritten external input rows or positions.
     /// False when a request is running.
     bool forget_held_rows();
