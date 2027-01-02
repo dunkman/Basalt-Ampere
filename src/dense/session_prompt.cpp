@@ -11,6 +11,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
     cells_valid_ = std::min(cells_valid_, r.pos);
+    invalidate_hidden_from(r.pos);
     int completed = 0;
     const auto progress = [&](int n) {
         completed = std::max(completed, n);
@@ -22,7 +23,7 @@ Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (cells_valid_ == r.pos) cells_valid_ += completed;
         return {};
     }
-    if (m_.prompt_split) {   // a long prompt across the cards (the prompt split)
+    if (m_.prompt_split && pos3_.end == 0) {   // explicit M-RoPE positions use forward_chunk's pos3 table
         std::string err;
         if (prompt_split_read(*m_.prompt_split, m_, st_, r.tokens, r.n_tokens, r.pos, progress, r.stop, err)) {
             if (cells_valid_ == r.pos) cells_valid_ += completed;
@@ -109,6 +110,7 @@ Result Session::set_hidden_capture(bool on, int& capacity) {
         }
         hidden_pos_.clear();
         if (own_hid_) {
+            drop_graphs(st_);   // captured graphs bake st_.hid's address
             if (st_.hid == own_hid_) st_.hid = nullptr;
             cudaFree(own_hid_);
             own_hid_ = nullptr;
@@ -127,7 +129,10 @@ Result Session::set_hidden_capture(bool on, int& capacity) {
             own_hid_ = nullptr;
             return fail(m_.o.arch + ": out of device memory for hidden rows");
         }
-        if (!st_.hid) st_.hid = own_hid_;
+        if (!st_.hid) {
+            drop_graphs(st_);   // re-capture solo graphs so they write b.xn to own_hid_
+            st_.hid = own_hid_;
+        }
     }
     hidden_pos_.assign(kHiddenKept, -1);
     capacity = kHiddenKept;
@@ -135,6 +140,12 @@ Result Session::set_hidden_capture(bool on, int& capacity) {
 }
 
 // Copies go out on the window's stream ahead of its picks: whoever receives the picks has the rows.
+void Session::invalidate_hidden_from(int64_t pos) {
+    if (!h_hidden_) return;
+    for (int64_t& p : hidden_pos_)
+        if (p >= pos) p = -1;
+}
+
 void Session::keep_hidden(int64_t pos, int T, cudaStream_t s) {
     if (!h_hidden_ || !st_.hid) return;
     const size_t H = (size_t) g_.n_embd;
@@ -146,6 +157,18 @@ void Session::keep_hidden(int64_t pos, int T, cudaStream_t s) {
         for (int i = 0; i < n; ++i) hidden_pos_[(size_t) (at + i)] = ok ? pos + t + i : -1;
         t += n;
     }
+}
+
+void Session::keep_hidden_path(int64_t pos, const int* path, int L, cudaStream_t s) {
+    if (!h_hidden_ || !st_.hid || path == nullptr || L <= 0) return;
+    const size_t H = (size_t) g_.n_embd;
+    for (int k = 0; k < L; ++k) {
+        const int at = (int) ((pos + k) % kHiddenKept);
+        const bool ok = cudaMemcpyAsync(h_hidden_ + (size_t) at * H, st_.hid + (size_t) path[k] * H,
+                                        H * sizeof(float), cudaMemcpyDeviceToHost, s) == cudaSuccess;
+        hidden_pos_[(size_t) at] = ok ? pos + k : -1;
+    }
+    cudaStreamSynchronize(s);
 }
 
 Result Session::read_hidden_rows(int64_t pos, int n_rows, float* out) {
@@ -162,6 +185,7 @@ Result Session::read_hidden_rows(int64_t pos, int n_rows, float* out) {
 }
 
 Result Session::set_pos3(const int32_t* pos3, int n_pos, int at, int32_t next_cursor) {
+    if (m_.split) return fail(m_.o.arch + ": explicit positions are not supported on a layer split");
     std::string err;
     if (!pos3_.set(pos3, n_pos, at, next_cursor, m_.o.max_context, err))
         return fail(m_.o.arch + ": " + err);
@@ -179,6 +203,7 @@ Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, m
     if (Result b = kv_back(pos + n_rows); !b.ok()) return b;
     if (Result s = settle(pos); !s.ok()) return s;
     cells_valid_ = std::min(cells_valid_, pos);
+    invalidate_hidden_from(pos);
     // one grid of merged rows: row j at (t, h, w) = (p, p + j / nx, p + j % nx), the text after it at p + max(nx, ny)
     const int64_t p = pos + st_.rope_delta;
     const int nx = image_grid.nx > 0 ? image_grid.nx : 0, ny = image_grid.ny > 0 ? image_grid.ny : 0;

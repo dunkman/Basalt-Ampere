@@ -116,6 +116,7 @@ void Runtime::clear_solo_book() {
         live_imgs.clear();
         live_ok = false;
         checks.clear();
+        invalidate_user_snaps();
     }
 }
 

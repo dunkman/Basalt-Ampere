@@ -56,6 +56,7 @@ bool Request::leave_in_slot() {
             runtime_.live_imgs.clear();
             runtime_.live_ok = false;
             runtime_.checks.clear();
+            if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
         }
         runtime_.solo_draft_back(!solo_moved);
     }
@@ -83,11 +84,16 @@ void Request::restore_decode_only_neutral() {
                                       return c.ids.size() > runtime_.live.size();
                                   }),
                                   runtime_.checks.end());
+            if (runtime_.solo_out == nullptr) {
+                for (auto& sn : runtime_.user_snaps_)
+                    if (sn.valid && sn.ids.size() > runtime_.live.size()) sn.valid = false;
+            }
         } else {
             basalt::log::warn("basalt serve", "restoring a decode-only prompt snapshot failed (%s); the slot's prefix is dropped",
                               runtime_.err.c_str());
             runtime_.err.clear();
             runtime_.checks.clear();
+            if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
             drop_live();
         }
         neutral_snap.reset();
@@ -107,6 +113,7 @@ void Request::restore_decode_only_neutral() {
                               runtime_.err.c_str());
             runtime_.err.clear();
             runtime_.checks.clear();
+            if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
         }
     }
     drop_live();
@@ -135,6 +142,7 @@ Flow Request::complete() {
                 runtime_.live_imgs.clear();
                 runtime_.live_ok = false;
                 runtime_.checks.clear();
+                if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
             } else {
                 runtime_.live = c->ids;
                 runtime_.live_imgs = c->imgs;

@@ -316,7 +316,7 @@ void SessionRuntime::rows_command(const std::string& cmd) {
         why = "want ROWS <at> <count> <file> inside a table of " + std::to_string(cap) + " rows";
     } else {
         std::vector<float> rows((size_t) count * (size_t) model_.desc().n_embd);
-        std::FILE* f = std::fopen(cmd.c_str() + name, "rb");
+        std::FILE* f = basalt::platform::open_file_utf8(cmd.c_str() + name, "rb");
         const bool whole = f != nullptr && std::fread(rows.data(), sizeof(float), rows.size(), f) == rows.size() && std::fgetc(f) == EOF;
         if (f != nullptr) std::fclose(f);
         if (!whole) why = "the file does not hold exactly these rows";
@@ -358,7 +358,7 @@ void SessionRuntime::hidden_command(const std::string& cmd) {
         if (const basalt::model::Result r = session().read_hidden_rows(pos, count, rows.data()); !r.ok()) {
             why = r.message;
         } else {
-            std::FILE* f = std::fopen(cmd.c_str() + name, "wb");
+            std::FILE* f = basalt::platform::open_file_utf8(cmd.c_str() + name, "wb");
             bool whole = f != nullptr && std::fwrite(rows.data(), sizeof(float), rows.size(), f) == rows.size();
             if (f != nullptr) whole = std::fclose(f) == 0 && whole;
             if (!whole) why = "writing the file failed";
@@ -377,7 +377,7 @@ void SessionRuntime::pos_command(const std::string& cmd) {
         return;
     }
     if (cmd == "POS CLEAR") {
-        if (pos3_written > 0 && !forget_held_rows()) {
+        if ((pos3_written > 0 || max_held_kv_len() > 0) && !forget_held_rows()) {
             std::printf("POS ERR a request is running\n");
         } else {
             session().clear_pos3();
@@ -395,13 +395,17 @@ void SessionRuntime::pos_command(const std::string& cmd) {
         why = "want POS <at> <count> <next_cursor> <file> inside a context of " + std::to_string(cap) + " positions";
     } else {
         std::vector<int32_t> pos((size_t) count * 3);
-        std::FILE* f = std::fopen(cmd.c_str() + name, "rb");
+        std::FILE* f = basalt::platform::open_file_utf8(cmd.c_str() + name, "rb");
         const bool whole = f != nullptr && std::fread(pos.data(), sizeof(int32_t), pos.size(), f) == pos.size() && std::fgetc(f) == EOF;
         if (f != nullptr) std::fclose(f);
         if (!whole) why = "the file does not hold exactly these positions";
         else if (disk.enabled()) why = "explicit positions cannot be kept on disk: turn that tier off";
-        else if (at < pos3_written && !forget_held_rows()) why = "a request is running";
-        else if (const basalt::model::Result r = session().set_pos3(pos.data(), count, at, next_cursor); !r.ok()) why = r.message;
+        else if ((at < pos3_written || at < max_held_kv_len()) && !forget_held_rows()) why = "a request is running";
+        else {
+            for (auto& sn : user_snaps_)
+                if (sn.valid && (sn.pos3_end > at || (int64_t) sn.ids.size() > at)) sn.valid = false;
+            if (const basalt::model::Result r = session().set_pos3(pos.data(), count, at, next_cursor); !r.ok()) why = r.message;
+        }
         if (why.empty()) pos3_written = at + count;
     }
     if (why.empty()) std::printf("POS OK %d\n", pos3_written);
@@ -439,6 +443,8 @@ void SessionRuntime::snap_command(const std::string& cmd) {
                 std::printf("SNAP ERR %s\n", r.message.c_str());
             } else {
                 sn.ids = live;
+                sn.imgs = live_imgs;
+                sn.adapter = adapter_cached;
                 session().get_pos3_state(sn.pos3_end, sn.pos3_next);
                 sn.valid = true;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -452,6 +458,8 @@ void SessionRuntime::snap_command(const std::string& cmd) {
         if (std::sscanf(cmd.c_str(), "SNAP LOAD %d", &slot) != 1 || slot < 0 || slot >= kUserSnaps ||
             (size_t) slot >= user_snaps_.size() || !user_snaps_[(size_t) slot].valid) {
             std::printf("SNAP ERR invalid snapshot slot\n");
+        } else if (user_snaps_[(size_t) slot].adapter != adapter_cached) {
+            std::printf("SNAP ERR snapshot adapter mismatch\n");
         } else {
             ckd_finish();
             const auto t0 = Clock::now();
@@ -462,13 +470,13 @@ void SessionRuntime::snap_command(const std::string& cmd) {
                 std::printf("SNAP ERR %s\n", r.message.c_str());
             } else {
                 live = sn.ids;
-                live_imgs.clear();
+                live_imgs = sn.imgs;
                 live_ok = true;
                 checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
                     return c.ids.size() > live.size();
                 }), checks.end());
                 for (auto& o : user_snaps_)
-                    if (o.valid && o.ids.size() > live.size()) o.valid = false;
+                    if (o.valid && (o.ids.size() > live.size() || o.pos3_end > sn.pos3_end)) o.valid = false;
                 session().restore_pos3_state(sn.pos3_end, sn.pos3_next);
                 pos3_written = (int) sn.pos3_end;
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();

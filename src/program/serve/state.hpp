@@ -257,12 +257,16 @@ public:
     struct UserSnap {
         bool valid = false;
         std::vector<int32_t> ids;
+        std::vector<ImgKey> imgs;
+        uint64_t adapter = 0;
         basalt::core::CheckpointBytes state;
         int64_t pos3_end = 0;
         int32_t pos3_next = 0;
     };
     static constexpr int kUserSnaps = 8;
     std::vector<UserSnap> user_snaps_;   ///< explicit client-managed running-state snapshots
+    void invalidate_user_snaps();
+    int64_t max_held_kv_len() const;
     /// Forgets held conversations whose token ids may refer to overwritten external input rows or positions.
     /// False when a request is running.
     bool forget_held_rows();

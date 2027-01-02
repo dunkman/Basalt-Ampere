@@ -71,7 +71,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     }
     // A tree whose every node extends its predecessor is the ordinary causal window.
     if (!forward_window(m_, st_, r.tokens, T, r.pos, pos3, err, branch_tree || check_tree ? st_.dtree : nullptr)) return fail(err);
-    keep_hidden(r.pos, T, st_.stream);
+    if (!use_tree) keep_hidden(r.pos, T, st_.stream);
     draw(T);
     if (r.logits && !use_tree) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
                                   cudaMemcpyDeviceToHost, st_.stream);
@@ -144,6 +144,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
         }
         pend_pos_ = r.pos;
         pend_T_ = L;
+        keep_hidden_path(r.pos, path, L, st_.stream);
         for (int k = 0; k < L; ++k) output_row_[k] = path[k];
         if (r.logits && (cudaMemcpyAsync(r.logits, st_.logits + (size_t) path[L - 1] * g_.n_vocab,
                                           (size_t) g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st_.stream) != cudaSuccess ||
@@ -270,7 +271,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
         cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     if (st_.hid)
         cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
-    keep_hidden(r.pos, (int) T, v.stream);
+    if (!batch_use_tree_) keep_hidden(r.pos, (int) T, v.stream);
     cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;
@@ -353,6 +354,7 @@ const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string
             kernels::compact_tree_kv(plan, r.pos, tp, v.stream);
         }
         pend_T_ = L;
+        keep_hidden_path(r.pos, path, L, v.stream);
         for (int k = 0; k < L; ++k) output_row_[k] = path[k];
         if (r.tree_accepted) *r.tree_accepted = L - 1;
         std::copy(out_tok, out_tok + L, h_picks_);

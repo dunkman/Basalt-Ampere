@@ -200,6 +200,7 @@ Flow Request::restore() {
         runtime_.live.clear();
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
+        if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
         runtime_.live_ok = false;
         runtime_.adapter_cached = sb.adapter;
         if (sb.cached) {
@@ -610,6 +611,7 @@ Flow Request::restore() {
                 runtime_.live_imgs.clear();
                 runtime_.live_ok = false;
                 runtime_.checks.clear();
+                if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
                 resume = 0;
                 from_live = false;
             }
@@ -628,6 +630,7 @@ Flow Request::restore() {
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;
         runtime_.checks.clear();
+        if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
         for (const ConvCheckpoint& c : incoming->checkpoints)
             if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.adapter_cached = incoming->adapter;
@@ -659,6 +662,7 @@ Flow Request::restore() {
     if (want_adapter != runtime_.adapter_cached) {
         runtime_.live_ok = false;
         runtime_.checks.clear();
+        if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
         runtime_.adapter_cached = want_adapter;
     }
     set_adapter(want_adapter);
@@ -667,6 +671,11 @@ Flow Request::restore() {
     runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
                      return (int64_t) c.ids.size() > resume || !starts_with(c.ids, c.imgs);
                  }), runtime_.checks.end());
+    if (runtime_.solo_out == nullptr) {
+        for (auto& sn : runtime_.user_snaps_)
+            if (sn.valid && ((int64_t) sn.ids.size() > resume || sn.adapter != want_adapter || !starts_with(sn.ids, sn.imgs)))
+                sn.valid = false;
+    }
     runtime_.live_ok = false;   // until this request has finished, the session is in between
     if (resume > 0 && !from_live) {
         ConvCheckpoint* c = nullptr;
@@ -687,6 +696,7 @@ Flow Request::restore() {
             runtime_.live_imgs.clear();
             runtime_.live_ok = false;
             runtime_.checks.clear();
+            if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
             resume = 0;
             from_live = false;
             // Re-verify admitted KV backing (and fail closed if a failed mount trimmed or poisoned an arena).
@@ -697,6 +707,7 @@ Flow Request::restore() {
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
+        if (runtime_.solo_out == nullptr) runtime_.invalidate_user_snaps();
     }
     runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();

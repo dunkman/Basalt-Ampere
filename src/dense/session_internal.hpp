@@ -211,6 +211,8 @@ private:
     float* own_hid_ = nullptr;            // st_.hid when no drafter owns it
     std::vector<int64_t> hidden_pos_;     // position stored in each ring row, -1 when empty
     void keep_hidden(int64_t pos, int T, cudaStream_t s);
+    void keep_hidden_path(int64_t pos, const int* path, int L, cudaStream_t s);
+    void invalidate_hidden_from(int64_t pos);
     Pos3Table pos3_;
     bool drafter_ = false, block_ = false;
     int n_draft_ = 0;

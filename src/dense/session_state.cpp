@@ -70,6 +70,7 @@ Result Session::running_restored(int64_t pos, const uint8_t* head) {
     for (int i = 0; i < 3; ++i) st_.tail_pos3[i] = (int32_t) h[4 + i];
     st_.dctx_from = pos - h[3];
     wide_ = h[7] != 0;
+    invalidate_hidden_from(pos);
     cells_valid_ = pos;
     return {};
 }
