@@ -182,10 +182,11 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 // streams (h_emb4_; row 0's may have been made while the drafter ran) and their Engram reads.
 bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only) {
     const size_t n = (size_t) g_.n_embd;
-    if (!prefillp::may_decode(pos, whole_from_)) return fail(kSkippedRows);
+    if (!may_go(pos)) return fail(kSkippedRows);
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     const int c_end = card0_only ? 1 : nc_;
+    set_replay_floor(prefillp::replay_floor(replay_floor_, pos, 0));   // 0 at the start of a conversation
     if (pos == 0) {
         whole_from_ = 0;
         for (int c = 0; c < c_end; ++c) op_[(size_t) c]->reset();
@@ -238,6 +239,9 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     const auto seg = [&](int i) { return static_cast<Session*>(v.ss[i]); };
     const auto row0 = [&](int i) { return (size_t) v.w.segs[(size_t) i].row0; };
     const auto rows = [&](int i) { return v.w.segs[(size_t) i].rows; };
+    const auto barred = [&](int i) {   // --short-text-guard: its rows route without the first token's experts
+        return m_.tiers().short_text_guard && bars_first_token_experts(v.reqs[i].pos, v.reqs[i].pos + rows(i));
+    };
     const EngramInfo& en = m_.pack().engram;
     HcArgs hca;
     hca.n_embd = (int) n;
@@ -254,7 +258,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
     const int32_t* wpos[2] = {nullptr, nullptr};
     // M1: the head of every layer replays from a graph captured once per composition. The key is what the capture
     // bakes: the segment sessions (attention_rows binds their rings, positions and compressor state as kernel
-    // arguments), each one's rows, the total rows and the lossy routing. A new slot set or layout captures anew.
+    // arguments), each one's rows and whether they are barred, the total rows and the lossy routing. A new slot set or
+    // layout captures anew.
     const bool graphs = decode_graph_on();
     static bool entered = false;
     if (!entered) {
@@ -272,7 +277,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         bkey.push_back((uint64_t) R);
         for (int i = 0; i < v.n; ++i) {
             bkey.push_back((uint64_t) (uintptr_t) v.ss[i]);
-            bkey.push_back((uint64_t) v.w.segs[(size_t) i].rows);
+            bkey.push_back((uint64_t) rows(i) | (uint64_t) barred(i) << 32);
             any_ad |= (uint64_t) (seg(i)->adapter_ >= 0);
         }
         bkey.push_back(any_ad);
@@ -339,6 +344,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
             wpos[card] = op_[card]->window_positions(p, R, st);
             op_[card]->stage_adapters({ad, (size_t) R}, st);
         }
+        for (int i = 0; i < v.n; ++i)
+            if (barred(i)) m_.guarded_bias(il);   // its first call allocates, which a capture refuses
         // The layer's head: everything up to the shared expert, which the host-placed routed experts follow. As the
         // solo head it is capturable: the positions and the router's ids ride fixed buffers, the segments' rings
         // stand with their sessions (the key).
@@ -383,6 +390,11 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 ra.prior = lossy_->route_prior();
             }
             route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);
+            for (int i = 0; i < v.n; ++i) {   // the short texts' rows choose again
+                if (!barred(i)) continue;
+                const size_t r = (size_t) row0(i), k = (size_t) g_.n_used;
+                router_select(rlogits_ + r * (size_t) g_.n_expert, m_.guarded_bias(il), rows(i), ra, ids_ + r * k, rw_ + r * k, st);
+            }
             if (lossy_ && lossy_->route_tail_skip() > 0)
                 kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                          lossy_->route_counts(), st);
