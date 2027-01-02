@@ -122,6 +122,8 @@ struct Geometry {
 struct Weights {
     std::vector<Layer> layers;
     const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
+    uint16_t* input_rows = nullptr;     ///< host side of extra rows after n_vocab (token id n_vocab + i reads row i)
+    int n_input_rows = 0;
     const float* out_norm = nullptr;
     Linear head;
     Mtp mtp;

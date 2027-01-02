@@ -302,6 +302,194 @@ bool SessionRuntime::next_batch_window() {
     return ok;
 }
 
+// ROWS <at> <count> <file>: float32 embedding rows for token ids n_vocab + at .., replying `ROWS OK <first_id>` or `ROWS ERR <why>`.
+void SessionRuntime::rows_command(const std::string& cmd) {
+    int at = -1, count = 0, name = 0;
+    std::string why;
+    const int cap = session().input_row_capacity();
+    if (solo_busy || batch_on()) {
+        why = "a request is running";
+    } else if (cap <= 0) {
+        why = "no input rows reserved (pass --input-rows N)";
+    } else if (std::sscanf(cmd.c_str(), "ROWS %d %d %n", &at, &count, &name) != 2 || name == 0 ||
+               at < 0 || count < 1 || count > cap || at > cap - count) {
+        why = "want ROWS <at> <count> <file> inside a table of " + std::to_string(cap) + " rows";
+    } else {
+        std::vector<float> rows((size_t) count * (size_t) model_.desc().n_embd);
+        std::FILE* f = basalt::platform::open_file_utf8(cmd.c_str() + name, "rb");
+        const bool whole = f != nullptr && std::fread(rows.data(), sizeof(float), rows.size(), f) == rows.size() && std::fgetc(f) == EOF;
+        if (f != nullptr) std::fclose(f);
+        if (!whole) why = "the file does not hold exactly these rows";
+        else {
+            rows_written.resize((size_t) cap);
+            const auto first = rows_written.begin() + at;
+            if (disk.enabled()) why = "rows cannot be told apart in conversations kept on disk: turn that tier off";
+            else if (std::find(first, first + count, true) != first + count && !forget_held_rows()) why = "a request is running";
+            else if (const basalt::model::Result r = session().set_input_rows(rows.data(), count, at); !r.ok()) why = r.message;
+            if (why.empty()) std::fill(first, first + count, true);
+        }
+    }
+    if (why.empty()) std::printf("ROWS OK %lld\n", (long long) n_vocab + at);
+    else std::printf("ROWS ERR %s\n", why.c_str());
+    std::fflush(stdout);
+}
+
+// HID ON | HID OFF | HID <pos> <count> <file>: opt-in capture and export of final normed hidden rows.
+void SessionRuntime::hidden_command(const std::string& cmd) {
+    if (cmd == "HID ON" || cmd == "HID OFF") {
+        if (solo_busy || batch_on()) {
+            std::printf("HID ERR a request is running\n");
+        } else {
+            int cap = 0;
+            const basalt::model::Result r = session().set_hidden_capture(cmd == "HID ON", cap);
+            if (r.ok()) std::printf("HID OK %d\n", cap);
+            else std::printf("HID ERR %s\n", r.message.c_str());
+        }
+        std::fflush(stdout);
+        return;
+    }
+    long long pos = -1;
+    int count = 0, name = 0;
+    std::string why;
+    if (std::sscanf(cmd.c_str(), "HID %lld %d %n", &pos, &count, &name) != 2 || name == 0 || pos < 0 || count < 1 || count > 1024) {
+        why = "want HID ON, HID OFF, or HID <pos> <count> <file>";
+    } else {
+        std::vector<float> rows((size_t) count * (size_t) model_.desc().n_embd);
+        if (const basalt::model::Result r = session().read_hidden_rows(pos, count, rows.data()); !r.ok()) {
+            why = r.message;
+        } else {
+            std::FILE* f = basalt::platform::open_file_utf8(cmd.c_str() + name, "wb");
+            bool whole = f != nullptr && std::fwrite(rows.data(), sizeof(float), rows.size(), f) == rows.size();
+            if (f != nullptr) whole = std::fclose(f) == 0 && whole;
+            if (!whole) why = "writing the file failed";
+        }
+    }
+    if (why.empty()) std::printf("HID OK %d\n", count);
+    else std::printf("HID ERR %s\n", why.c_str());
+    std::fflush(stdout);
+}
+
+// POS CLEAR | POS <at> <count> <next_cursor> <file>: explicit int32 [count][3] M-RoPE coordinates, followed linearly from next_cursor.
+void SessionRuntime::pos_command(const std::string& cmd) {
+    if (solo_busy || batch_on()) {
+        std::printf("POS ERR a request is running\n");
+        std::fflush(stdout);
+        return;
+    }
+    if (cmd == "POS CLEAR") {
+        if ((pos3_written > 0 || max_held_kv_len() > 0) && !forget_held_rows()) {
+            std::printf("POS ERR a request is running\n");
+        } else {
+            session().clear_pos3();
+            pos3_written = 0;
+            std::printf("POS OK 0\n");
+        }
+        std::fflush(stdout);
+        return;
+    }
+    int at = -1, count = 0, next_cursor = 0, name = 0;
+    std::string why;
+    const int64_t cap = o.max_context;
+    if (std::sscanf(cmd.c_str(), "POS %d %d %d %n", &at, &count, &next_cursor, &name) != 3 || name == 0 ||
+        at < 0 || count < 1 || count > cap || at > cap - count) {
+        why = "want POS <at> <count> <next_cursor> <file> inside a context of " + std::to_string(cap) + " positions";
+    } else {
+        std::vector<int32_t> pos((size_t) count * 3);
+        std::FILE* f = basalt::platform::open_file_utf8(cmd.c_str() + name, "rb");
+        const bool whole = f != nullptr && std::fread(pos.data(), sizeof(int32_t), pos.size(), f) == pos.size() && std::fgetc(f) == EOF;
+        if (f != nullptr) std::fclose(f);
+        if (!whole) why = "the file does not hold exactly these positions";
+        else if (disk.enabled()) why = "explicit positions cannot be kept on disk: turn that tier off";
+        else if ((at < pos3_written || at < max_held_kv_len()) && !forget_held_rows()) why = "a request is running";
+        else {
+            for (auto& sn : user_snaps_)
+                if (sn.valid && (sn.pos3_end > at || (int64_t) sn.ids.size() > at)) sn.valid = false;
+            if (const basalt::model::Result r = session().set_pos3(pos.data(), count, at, next_cursor); !r.ok()) why = r.message;
+        }
+        if (why.empty()) pos3_written = at + count;
+    }
+    if (why.empty()) std::printf("POS OK %d\n", pos3_written);
+    else std::printf("POS ERR %s\n", why.c_str());
+    std::fflush(stdout);
+}
+
+// SNAP CLEAR | SNAP SAVE <slot> | SNAP LOAD <slot>: explicit running-state + KV-pointer snapshots.
+void SessionRuntime::snap_command(const std::string& cmd) {
+    if (cmd == "SNAP CLEAR") {
+        for (auto& s : user_snaps_) s.valid = false;
+        std::printf("SNAP OK 0\n");
+        std::fflush(stdout);
+        return;
+    }
+    if (solo_busy || batch_on()) {
+        std::printf("SNAP ERR a request is running\n");
+        std::fflush(stdout);
+        return;
+    }
+    int slot = -1;
+    if (cmd.rfind("SNAP SAVE ", 0) == 0) {
+        if (std::sscanf(cmd.c_str(), "SNAP SAVE %d", &slot) != 1 || slot < 0 || slot >= kUserSnaps) {
+            std::printf("SNAP ERR want SNAP SAVE <0..%d>\n", kUserSnaps - 1);
+        } else if (!live_ok || live.empty()) {
+            std::printf("SNAP ERR no live conversation\n");
+        } else {
+            ckd_finish();
+            const auto t0 = Clock::now();
+            if (user_snaps_.size() < (size_t) kUserSnaps) user_snaps_.resize((size_t) kUserSnaps);
+            UserSnap& sn = user_snaps_[(size_t) slot];
+            const basalt::model::Result r = save_running_now(sn.state, (int64_t) live.size());
+            if (!r.ok()) {
+                sn.valid = false;
+                std::printf("SNAP ERR %s\n", r.message.c_str());
+            } else {
+                sn.ids = live;
+                sn.imgs = live_imgs;
+                sn.adapter = adapter_cached;
+                session().get_pos3_state(sn.pos3_end, sn.pos3_next);
+                sn.valid = true;
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::printf("SNAP OK %zu %zu %.2f\n", sn.ids.size(), sn.state.size(), ms);
+            }
+        }
+        std::fflush(stdout);
+        return;
+    }
+    if (cmd.rfind("SNAP LOAD ", 0) == 0) {
+        if (std::sscanf(cmd.c_str(), "SNAP LOAD %d", &slot) != 1 || slot < 0 || slot >= kUserSnaps ||
+            (size_t) slot >= user_snaps_.size() || !user_snaps_[(size_t) slot].valid) {
+            std::printf("SNAP ERR invalid snapshot slot\n");
+        } else if (user_snaps_[(size_t) slot].adapter != adapter_cached) {
+            std::printf("SNAP ERR snapshot adapter mismatch\n");
+        } else {
+            ckd_finish();
+            const auto t0 = Clock::now();
+            const UserSnap& sn = user_snaps_[(size_t) slot];
+            basalt::model::Result r = restore_running_from(sn.state, (int64_t) sn.ids.size());
+            if (r.ok()) r = session().set_history(sn.ids.data(), (int64_t) sn.ids.size());
+            if (!r.ok()) {
+                std::printf("SNAP ERR %s\n", r.message.c_str());
+            } else {
+                live = sn.ids;
+                live_imgs = sn.imgs;
+                live_ok = true;
+                checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
+                    return c.ids.size() > live.size();
+                }), checks.end());
+                for (auto& o : user_snaps_)
+                    if (o.valid && (o.ids.size() > live.size() || o.pos3_end > sn.pos3_end)) o.valid = false;
+                session().restore_pos3_state(sn.pos3_end, sn.pos3_next);
+                pos3_written = (int) sn.pos3_end;
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::printf("SNAP OK %zu %.2f\n", live.size(), ms);
+            }
+        }
+        std::fflush(stdout);
+        return;
+    }
+    std::printf("SNAP ERR unknown SNAP command\n");
+    std::fflush(stdout);
+}
+
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>

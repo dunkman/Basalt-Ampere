@@ -323,6 +323,43 @@ void Runtime::clear_conversation_cache() {
     report_conversations();
 }
 
+void Runtime::invalidate_user_snaps() {
+    for (auto& s : user_snaps_) s.valid = false;
+}
+
+int64_t Runtime::max_held_kv_len() const {
+    if (conversations && conversations->size() > 0) return o.max_context;
+    int64_t best = 0;
+    if (live_ok) best = std::max<int64_t>(best, (int64_t) live.size());
+    if (solo_out != nullptr) {
+        if (solo_out->live_ok) best = std::max<int64_t>(best, (int64_t) solo_out->live.size());
+        for (const ConvCheckpoint& c : solo_out->checks) best = std::max<int64_t>(best, (int64_t) c.ids.size());
+    }
+    for (const ConvCheckpoint& c : checks) best = std::max<int64_t>(best, (int64_t) c.ids.size());
+    for (const BSlot& s : bs) best = std::max<int64_t>(best, (int64_t) s.ids.size());
+    for (const UserSnap& sn : user_snaps_)
+        if (sn.valid) best = std::max<int64_t>(best, (int64_t) sn.ids.size());
+    return best;
+}
+
+bool Runtime::forget_held_rows() {
+    if (solo_busy || batch_on()) return false;
+    ckd_finish();   // drain any pending checkpoint save before freeing checkpoint buffers
+    finish_park_prefault(false);
+    for (int b = 0; b < (int) bs.size(); ++b)
+        if (!bs[(size_t) b].ids.empty() || bs[(size_t) b].cached) drop_slot(b);
+    clear_solo_book();
+    if (conversations) {
+        conversations->limit_reuse(0);
+        conversations->clear();
+        (void) conversations->take_spilled();
+        (void) conversations->take_freed();
+    }
+    // Keep rows_written markers: clearing conversations does not erase the embedding table.
+    invalidate_user_snaps();
+    return true;
+}
+
 void Runtime::shed_if_low() {
     if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {
         park_shed_drop_.reset();

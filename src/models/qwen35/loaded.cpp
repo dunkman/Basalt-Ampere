@@ -5,6 +5,8 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include <algorithm>
+#include <cstring>
 #include <filesystem>
 
 namespace basalt::models::qwen35 {
@@ -239,13 +241,23 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             embd_dev_ = p;
             return p;
         };
-        if (!core::alloc_mapped_or_vram(embd_bytes, embd_it, "basalt qwen35", "the token embedding", alloc_embd, embd, err))
+        const uint64_t extra = (uint64_t) std::max(0, req.input_rows);
+        if (!core::alloc_mapped_or_vram(embd_bytes + extra * H * 2, embd_it, "basalt qwen35", "the token embedding", alloc_embd, embd, err))
             return false;
     }
     embd_ = embd.host;
     embd_dev_id_ = embd.device;
     plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
+    if (req.input_rows > 0) {
+        if (embd.host == nullptr) {
+            err = "basalt qwen35: --input-rows requires host-mapped token embeddings";
+            return false;
+        }
+        w.n_input_rows = req.input_rows;
+        w.input_rows = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(embd.host) + embd_bytes);
+        std::memset(w.input_rows, 0, (size_t) w.n_input_rows * H * 2);
+    }
     if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
     stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone

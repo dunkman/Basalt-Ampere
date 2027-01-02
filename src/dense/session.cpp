@@ -215,6 +215,8 @@ Session::~Session() {
     if (done_) cudaEventDestroy(done_);
     if (d_hist_) cudaFree(d_hist_);
     if (h_picks_) cudaFreeHost(h_picks_);
+    if (h_hidden_) cudaFreeHost(h_hidden_);
+    if (own_hid_) cudaFree(own_hid_);
 }
 
 cudaError_t lptune_apply(float*, size_t, const float*, float, cudaStream_t);

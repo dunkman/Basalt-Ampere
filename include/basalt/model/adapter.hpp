@@ -126,6 +126,7 @@ struct LoadRequest {
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
     std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name (none: nothing of them is allocated, launched or logged)
     bool kv_host_vmm = false;         ///< --kv-resident host|auto: back elastic KV cells with NVIDIA host NUMA VMM instead of VRAM
+    int input_rows = 0;               ///< --input-rows: extra embedding rows past n_vocab for ROWS commands (0 = off)
     bool kv_host_vmm_auto = false;    ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
     bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
@@ -687,6 +688,29 @@ public:
     /// encode_image gave it.
     virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid,
                                       const PrefillCallbacks& = {});
+    /// Extra embedding rows supplied by a client: token id n_vocab + at reads row at in any prompt read or decode window.
+    virtual int input_row_capacity() const { return 0; }
+    virtual Result set_input_rows(const float* rows, int n_rows, int at) {
+        (void) rows; (void) n_rows; (void) at;
+        return {Status::NotImplemented, "this model takes no input rows"};
+    }
+    /// Opt-in ring capture of final normed hidden rows read by decode windows.
+    virtual Result set_hidden_capture(bool on, int& capacity) {
+        (void) on; capacity = 0;
+        return {Status::NotImplemented, "this model keeps no hidden rows"};
+    }
+    virtual Result read_hidden_rows(int64_t pos, int n_rows, float* out) {
+        (void) pos; (void) n_rows; (void) out;
+        return {Status::NotImplemented, "this model keeps no hidden rows"};
+    }
+    /// Explicit 3D M-RoPE positions for cells at..at+n_pos-1 (`pos3` [n_pos][3]), followed linearly from `next_cursor`.
+    virtual Result set_pos3(const int32_t* pos3, int n_pos, int at, int32_t next_cursor) {
+        (void) pos3; (void) n_pos; (void) at; (void) next_cursor;
+        return {Status::NotImplemented, "this model takes no explicit positions"};
+    }
+    virtual void clear_pos3() {}
+    virtual void get_pos3_state(int64_t& end, int32_t& next) const { end = 0; next = 0; }
+    virtual void restore_pos3_state(int64_t end, int32_t next) { (void) end; (void) next; }
     /// Adjacent complete pictures of one shape within a checkpoint interval. NotImplemented means no session state changed and the
     /// caller may feed the first picture through prefill_embeddings.
     virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {});

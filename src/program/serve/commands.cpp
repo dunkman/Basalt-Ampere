@@ -272,6 +272,22 @@ Flow Runtime::dispatch() {
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
         return Flow::next;
     }
+    if (line.rfind("ROWS ", 0) == 0) {   // ROWS <at> <count> <file>: float32 embedding rows for ids n_vocab + at ..
+        rows_command(line);
+        return Flow::next;
+    }
+    if (line == "HID ON" || line == "HID OFF" || line.rfind("HID ", 0) == 0) {   // HID ON|OFF | HID <pos> <count> <file>
+        hidden_command(line);
+        return Flow::next;
+    }
+    if (line == "POS CLEAR" || line.rfind("POS ", 0) == 0) {   // POS CLEAR | POS <at> <count> <next_cursor> <file>
+        pos_command(line);
+        return Flow::next;
+    }
+    if (line == "SNAP CLEAR" || line.rfind("SNAP ", 0) == 0) {   // SNAP CLEAR | SNAP SAVE <slot> | SNAP LOAD <slot>
+        snap_command(line);
+        return Flow::next;
+    }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
         const BusyScope busy_scope("encode");

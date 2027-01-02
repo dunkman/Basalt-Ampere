@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/cell_copy.hpp"
 #include "internal.hpp"
+#include "pos3_table.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/diag.hpp"
@@ -58,6 +59,14 @@ public:
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
 
     bool copy_drafts() const override { return max_window() > 1; }
+    int input_row_capacity() const override { return m_.w.n_input_rows; }
+    Result set_input_rows(const float* rows, int n_rows, int at) override;
+    Result set_hidden_capture(bool on, int& capacity) override;
+    Result read_hidden_rows(int64_t pos, int n_rows, float* out) override;
+    Result set_pos3(const int32_t* pos3, int n_pos, int at, int32_t next_cursor) override;
+    void clear_pos3() override;
+    void get_pos3_state(int64_t& end, int32_t& next) const override;
+    void restore_pos3_state(int64_t end, int32_t next) override;
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
     int block_width(int n) const;
     // session_draft.cpp
@@ -197,6 +206,14 @@ private:
     const Geometry& g_;
     SessionState st_;
     int32_t* h_picks_ = nullptr;
+    static constexpr int kHiddenKept = 1024;
+    float* h_hidden_ = nullptr;           // opt-in page-locked ring [kHiddenKept][n_embd], row pos % kHiddenKept
+    float* own_hid_ = nullptr;            // st_.hid when no drafter owns it
+    std::vector<int64_t> hidden_pos_;     // position stored in each ring row, -1 when empty
+    void keep_hidden(int64_t pos, int T, cudaStream_t s);
+    void keep_hidden_path(int64_t pos, const int* path, int L, cudaStream_t s);
+    void invalidate_hidden_from(int64_t pos);
+    Pos3Table pos3_;
     bool drafter_ = false, block_ = false;
     int n_draft_ = 0;
     kernels::DraftTree h_dtree_{};

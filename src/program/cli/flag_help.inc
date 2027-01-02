@@ -100,6 +100,7 @@
 "                       once loaded and between requests; if another program then pushes the engine's VRAM out, the engine can hang\n"
 "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6, ~118 MB\n"
 "                       of RAM each; 0 = read every prompt from the start)\n"
+"  --input-rows N       --serve: reserve N extra embedding rows past the vocabulary for ROWS commands (default 0 = off)\n"
 "  --checkpoint-pool-mib N  --serve: page-locked RAM every slot's checkpoints share, held from the start\n"
 "                       (default 4096); past it the least recently used checkpoint leaves\n"
 "  --conversation-cache-mib N  --serve: RAM budget for parked conversations, including idle slots\n"
