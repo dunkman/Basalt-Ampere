@@ -61,6 +61,7 @@ A merge that takes upstream's side of a file both sides changed drops the fork's
 - **Run the tests locally**, `ctest --test-dir build` on the card and `-L cpu`: no PR workflow builds.
 - **Pin what the fork adds.** A fork-only change of behaviour lands with a test that fails, or no longer compiles, once the change is gone. The audit shows a lost line; only a test shows a lost behaviour.
 - **Offer upstream what is not Ampere-specific.** Once upstream carries a fix, a sync cannot lose it.
+- **Merge the sync with a merge commit.** Rebase and squash rewrite its commits and drop the record that upstream's are in: the next sync meets them again as new, and the audit starts from the wrong base.
 
 ## Rules
 
@@ -72,6 +73,6 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) in full, along with these agent-specif
 - **Read before answering.** Check the code, docs and existing results before stating a fact about Basalt.
 - **Prevent duplicate PRs and require evidence.** Before proposing or opening a PR, check open issues and PRs for the same work. Don’t claim ABBA or KLD validation is complete unless the underlying run evidence is available, verifiable, and tied to the candidate and baseline revisions.
 - **No amends, no force-pushes.** Always make new commits.
-- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
+- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits). An upstream sync is the exception: it takes a merge commit (see Upstream syncs).
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
