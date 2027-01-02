@@ -253,6 +253,16 @@ public:
     virtual void rows_command(const std::string&) {}
     virtual void hidden_command(const std::string&) {}
     virtual void pos_command(const std::string&) {}
+    virtual void snap_command(const std::string&) {}
+    struct UserSnap {
+        bool valid = false;
+        std::vector<int32_t> ids;
+        basalt::core::CheckpointBytes state;
+        int64_t pos3_end = 0;
+        int32_t pos3_next = 0;
+    };
+    static constexpr int kUserSnaps = 8;
+    std::vector<UserSnap> user_snaps_;   ///< explicit client-managed running-state snapshots
     /// Forgets held conversations whose token ids may refer to overwritten external input rows or positions.
     /// False when a request is running.
     bool forget_held_rows();

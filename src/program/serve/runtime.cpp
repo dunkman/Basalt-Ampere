@@ -336,6 +336,7 @@ bool Runtime::forget_held_rows() {
         (void) conversations->take_freed();
     }
     rows_written.assign(rows_written.size(), false);
+    for (auto& s : user_snaps_) s.valid = false;
     return true;
 }
 

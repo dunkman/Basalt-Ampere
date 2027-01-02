@@ -182,3 +182,12 @@ existing image cache budget and eviction lifetime. Engines without the capabilit
 sidecar vision and videos retain the SVE protocol. Mixed image/video requests use
 SVE for every record. With the option on, no picture goes by its identity alone. The
 existing KV checkpoint policy applies.
+
+## Streaming and multimodal protocol extensions
+
+Four optional `--serve` commands support external encoders and interactive rollback without modifying the shared decode loop. Each command is a no-op with zero memory or compute overhead when unused.
+
+- **`ROWS <at> <count> <file>`** (requires `--input-rows N`, default `0` = off): loads `count` finite `float32` embedding rows of width `n_embd` into the table immediately past the token vocabulary (round-to-nearest ties-to-even `bf16`), making token id `n_vocab + at + i` reference row `i` in prompt reads and decode windows when penalties, logit bias, and prompt scoring are off. Replies `ROWS OK <first_id>` or `ROWS ERR <reason>`. Overwriting previously written rows forgets held conversations first; refused while a request is running or when the disk tier is enabled.
+- **`HID ON | HID OFF | HID <pos> <count> <file>`**: opt-in ring capture (`1024` rows) of the final normed hidden rows read by decode windows. `HID ON` allocates the ring lazily and replies `HID OK <capacity>`; `HID OFF` frees it and replies `HID OK 0`; `HID <pos> <count> <file>` writes `float32` rows `[count][n_embd]` and replies `HID OK <count>` or `HID ERR <reason>`.
+- **`POS CLEAR | POS <at> <count> <next_cursor> <file>`**: loads explicit `int32` `[count][3]` M-RoPE coordinates for context cells `at..at+count-1` (gaps filled linearly from the previous cursor) and continues linearly from `next_cursor` afterward. Decoupled from `--input-rows` (bounded by `--max-context`). Replies `POS OK <end>` or `POS ERR <reason>`. Overwriting earlier cells or clearing forgets held conversations first; refused while a request is running or when the disk tier is enabled.
+- **`SNAP CLEAR | SNAP SAVE <0..7> | SNAP LOAD <0..7>`**: saves or restores the live conversation's running state, token history, and explicit M-RoPE cursor in up to 8 slots for low-latency rollback. Replies `SNAP OK <tokens> <bytes> <ms>` on save, `SNAP OK <tokens> <ms>` on load, `SNAP OK 0` on clear, or `SNAP ERR <reason>`. Loading a snapshot drops checkpoints and other snapshots past the restored length.

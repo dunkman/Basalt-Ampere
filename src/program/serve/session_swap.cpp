@@ -409,6 +409,79 @@ void SessionRuntime::pos_command(const std::string& cmd) {
     std::fflush(stdout);
 }
 
+// SNAP CLEAR | SNAP SAVE <slot> | SNAP LOAD <slot>: explicit running-state + KV-pointer snapshots.
+void SessionRuntime::snap_command(const std::string& cmd) {
+    if (cmd == "SNAP CLEAR") {
+        for (auto& s : user_snaps_) s.valid = false;
+        std::printf("SNAP OK 0\n");
+        std::fflush(stdout);
+        return;
+    }
+    if (solo_busy || batch_on()) {
+        std::printf("SNAP ERR a request is running\n");
+        std::fflush(stdout);
+        return;
+    }
+    int slot = -1;
+    if (cmd.rfind("SNAP SAVE ", 0) == 0) {
+        if (std::sscanf(cmd.c_str(), "SNAP SAVE %d", &slot) != 1 || slot < 0 || slot >= kUserSnaps) {
+            std::printf("SNAP ERR want SNAP SAVE <0..%d>\n", kUserSnaps - 1);
+        } else if (!live_ok || live.empty()) {
+            std::printf("SNAP ERR no live conversation\n");
+        } else {
+            ckd_finish();
+            const auto t0 = Clock::now();
+            if (user_snaps_.size() < (size_t) kUserSnaps) user_snaps_.resize((size_t) kUserSnaps);
+            UserSnap& sn = user_snaps_[(size_t) slot];
+            const basalt::model::Result r = save_running_now(sn.state, (int64_t) live.size());
+            if (!r.ok()) {
+                sn.valid = false;
+                std::printf("SNAP ERR %s\n", r.message.c_str());
+            } else {
+                sn.ids = live;
+                session().get_pos3_state(sn.pos3_end, sn.pos3_next);
+                sn.valid = true;
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::printf("SNAP OK %zu %zu %.2f\n", sn.ids.size(), sn.state.size(), ms);
+            }
+        }
+        std::fflush(stdout);
+        return;
+    }
+    if (cmd.rfind("SNAP LOAD ", 0) == 0) {
+        if (std::sscanf(cmd.c_str(), "SNAP LOAD %d", &slot) != 1 || slot < 0 || slot >= kUserSnaps ||
+            (size_t) slot >= user_snaps_.size() || !user_snaps_[(size_t) slot].valid) {
+            std::printf("SNAP ERR invalid snapshot slot\n");
+        } else {
+            ckd_finish();
+            const auto t0 = Clock::now();
+            const UserSnap& sn = user_snaps_[(size_t) slot];
+            basalt::model::Result r = restore_running_from(sn.state, (int64_t) sn.ids.size());
+            if (r.ok()) r = session().set_history(sn.ids.data(), (int64_t) sn.ids.size());
+            if (!r.ok()) {
+                std::printf("SNAP ERR %s\n", r.message.c_str());
+            } else {
+                live = sn.ids;
+                live_imgs.clear();
+                live_ok = true;
+                checks.erase(std::remove_if(checks.begin(), checks.end(), [&](const ConvCheckpoint& c) {
+                    return c.ids.size() > live.size();
+                }), checks.end());
+                for (auto& o : user_snaps_)
+                    if (o.valid && o.ids.size() > live.size()) o.valid = false;
+                session().restore_pos3_state(sn.pos3_end, sn.pos3_next);
+                pos3_written = (int) sn.pos3_end;
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                std::printf("SNAP OK %zu %.2f\n", live.size(), ms);
+            }
+        }
+        std::fflush(stdout);
+        return;
+    }
+    std::printf("SNAP ERR unknown SNAP command\n");
+    std::fflush(stdout);
+}
+
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
 // <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>

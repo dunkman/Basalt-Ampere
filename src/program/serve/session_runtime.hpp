@@ -103,6 +103,7 @@ public:
     void rows_command(const std::string& cmd) override;
     void hidden_command(const std::string& cmd) override;
     void pos_command(const std::string& cmd) override;
+    void snap_command(const std::string& cmd) override;
     int input_row_capacity() override { return session().input_row_capacity(); }
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
