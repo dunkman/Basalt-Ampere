@@ -195,6 +195,20 @@ void cp_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* 
         dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
+#if BASALT_CUDA_CC == 86
+// The narrow down shape: every block that fits the card at once, no more than the items.
+template<int K, class C, int TY>
+void cp_down_loop(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    constexpr auto kernel = xt::down_loop_kernel<TY, K, C, NoFinish>;
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (e.hidden / C::ROWS);
+    cudaError_t err = cudaSuccess;
+    const int resident = cuda_launch::persistent_blocks<kernel, C::NT, C::SMEM>(-1, &err);
+    check_err(err, "moe tile loop");
+    launch_tile_sized<kernel>(dim3((unsigned) (items < resident ? items : resident)), dim3(C::NT), (size_t) C::SMEM, s,
+                              plan_of(p), layout_of(e), h, y, NoFinish{}, items);
+}
+#endif
+
 #if BASALT_CUDA_CC >= 90
 bool compact_sm() { return cuda_launch::is_compact_integrated(-1, kCompactSmMax); }
 
@@ -290,12 +304,19 @@ void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y
 #else
 // Gate/up streams twice as many weights as down, so it takes a deeper pipeline once enough pairs are present.
 template<int K, int T, int R, int S> using Nv = xt::Cfg<xt::kNvfp4, K, T, R, S>;
+
+// A decode window's 2048 x 512 experts (under kMxMid pairs) on sm_86 keep 64 rows over three stages in both products: the
+// deeper gate/up pipeline and the 128-row down hold so much shared memory that few blocks fit an SM together.
+bool narrow_shape(const Experts& e, const TilePlan& p) {
+    return BASALT_CUDA_CC == 86 && e.hidden == kHidden && e.ff == kFf && p.pairs < kMxMid;
+}
+
 template<int H>
 void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h,
                    cudaStream_t s) {
     constexpr int kNvDeep = 40;
     launch_rows_f16(x, rows, H, xh, s);
-    if (p.pairs < kNvDeep) cp_gate_up_one<Nv<H, 8, 64, 3>, xt::kNvfp4, H>(e, p, xh, h, s);
+    if (p.pairs < kNvDeep || narrow_shape(e, p)) cp_gate_up_one<Nv<H, 8, 64, 3>, xt::kNvfp4, H>(e, p, xh, h, s);
     else if (p.pairs < kMxMid) cp_gate_up_one<Nv<H, 8, 64, 8>, xt::kNvfp4, H>(e, p, xh, h, s);
     else if (p.pairs < kMxWide) cp_gate_up_one<Nv<H, 16, 128, 2>, xt::kNvfp4, H>(e, p, xh, h, s);
     else cp_gate_up_one<Nv<H, 32, 64, 3>, xt::kNvfp4, H>(e, p, xh, h, s);
@@ -303,6 +324,10 @@ void gate_up_nvfp4(const Experts& e, const TilePlan& p, const float* x, int rows
 
 template<int F>
 void down_nvfp4(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+#if BASALT_CUDA_CC == 86
+    if constexpr (F == kFf)
+        if (narrow_shape(e, p)) return cp_down_loop<F, Nv<F, 8, 64, 3>, xt::kNvfp4>(e, p, h, y, s);
+#endif
     if (p.pairs < kMxNarrow) cp_down_one<F, Nv<F, 8, 64, 3>, xt::kNvfp4>(e, p, h, y, s);
     else if (p.pairs < kMxMid) cp_down_one<F, Nv<F, 8, 128, 3>, xt::kNvfp4>(e, p, h, y, s);
     else if (p.pairs < kMxWide) cp_down_one<F, Nv<F, 16, 128, 2>, xt::kNvfp4>(e, p, h, y, s);
