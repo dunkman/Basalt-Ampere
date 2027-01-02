@@ -239,7 +239,7 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStr
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
-    if (kPreSm89) {   // H in FP32, with both dense products on BF16 + cuBLAS
+    if (kPreSm89) {   // H in FP32, with both dense products on the probed product (BF16 or scaled FP16)
         if (!x) throw std::runtime_error("mistral5 prompt: FP32 MLP input is required below sm_89");
         for (int r = 0; r < rows; r += (int) kInt8Rows) {
             const int part = (int) std::min<int64_t>(kInt8Rows, rows - r);
